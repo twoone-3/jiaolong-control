@@ -2,15 +2,21 @@
 //!
 //! The sampler owns one background thread. It publishes immutable `Arc<Snapshot>`
 //! values; the GPUI view only clones an `Arc` on its refresh tick, mirroring the
-//! data-flow style used by Argus.
+//! data-flow style used by Argus. Hardware writes travel as commands to the same
+//! worker thread so the non-`Send` WMI connection never leaves it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use jlc_core::{HostInfo, SystemSampler, Telemetry, VendorInfo, VendorWmi};
+use jlc_core::vendor::VendorError;
+use jlc_core::{
+    AcType, HostInfo, PowerSource, SystemMode, SystemSampler, Telemetry, VendorInfo, VendorWmi,
+    power,
+};
 use serde::{Deserialize, Serialize};
 
 /// An immutable point-in-time view of everything the dashboard shows.
@@ -32,30 +38,121 @@ impl Snapshot {
     }
 }
 
-/// Background sampler that publishes snapshots at a fixed interval.
+/// Errors returned by hardware control commands.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ControlError {
+    #[error("厂商 ACPI-WMI 接口不可用，请以管理员身份运行程序")]
+    VendorUnavailable,
+    #[error("当前为电池供电，请连接电源适配器后再切换性能模式")]
+    BatteryOnly,
+    #[error("无法确认电源状态，请连接电源适配器后再试")]
+    PowerUnknown,
+    #[error("当前为 USB-C 供电，暂不支持切换性能模式")]
+    TypeCPower,
+    #[error("固件未接受模式切换：{0}")]
+    Rejected(String),
+    #[error("固件响应超时，请重试")]
+    Timeout,
+    #[error("控制线程不可用")]
+    WorkerGone,
+}
+
+/// Pure safety gate for firmware mode changes. Mirrors the original control
+/// center rules: only on AC power, and never while powered through USB-C.
+fn validate_mode_change(
+    vendor_available: bool,
+    source: PowerSource,
+    ac_type: Option<AcType>,
+) -> Result<(), ControlError> {
+    if !vendor_available {
+        return Err(ControlError::VendorUnavailable);
+    }
+    match source {
+        PowerSource::Ac => {}
+        PowerSource::Battery => return Err(ControlError::BatteryOnly),
+        PowerSource::Unknown => return Err(ControlError::PowerUnknown),
+    }
+    if ac_type == Some(AcType::TypeC) {
+        return Err(ControlError::TypeCPower);
+    }
+    Ok(())
+}
+
+fn map_vendor_error(err: VendorError) -> ControlError {
+    let text = err.to_string();
+    if text.contains("0x80041003") || text.to_ascii_lowercase().contains("access denied") {
+        ControlError::VendorUnavailable
+    } else {
+        ControlError::Rejected(text)
+    }
+}
+
+fn apply_system_mode(
+    mode: SystemMode,
+    vendor: &Option<VendorWmi>,
+    vendor_info: &mut VendorInfo,
+) -> Result<(), ControlError> {
+    validate_mode_change(
+        vendor_info.available,
+        power::power_status().source,
+        vendor_info.ac_type,
+    )?;
+    let connection = vendor.as_ref().ok_or(ControlError::VendorUnavailable)?;
+
+    connection.set_system_mode(mode).map_err(map_vendor_error)?;
+
+    // Read back instead of trusting the write: the UI must only show a mode
+    // that the firmware actually reports.
+    let info = connection.read_info();
+    let actual = info.mode;
+    let available = info.available;
+    *vendor_info = info;
+    if !available {
+        return Err(ControlError::VendorUnavailable);
+    }
+    if actual != Some(mode) {
+        return Err(ControlError::Rejected(format!(
+            "读回的模式为 {}",
+            actual.map(SystemMode::label).unwrap_or("未知")
+        )));
+    }
+    Ok(())
+}
+
+enum Command {
+    SetSystemMode {
+        mode: SystemMode,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
+}
+
+/// Background sampler and control worker.
 pub struct Sampler {
     latest: Arc<RwLock<Arc<Snapshot>>>,
     stop: Arc<AtomicBool>,
+    commands: mpsc::Sender<Command>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Sampler {
-    /// Spawns the sampling thread. `interval` is clamped to at least 250 ms.
+    /// Spawns the worker thread. `interval` is clamped to at least 250 ms.
     pub fn start(interval: Duration) -> Self {
         let interval = interval.max(Duration::from_millis(250));
         let latest = Arc::new(RwLock::new(Arc::new(Snapshot::default())));
         let stop = Arc::new(AtomicBool::new(false));
+        let (commands, command_rx) = mpsc::channel();
 
         let latest_for_thread = Arc::clone(&latest);
         let stop_for_thread = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
             .name("jlc-sampler".into())
-            .spawn(move || run_sampler(latest_for_thread, stop_for_thread, interval))
+            .spawn(move || run_sampler(latest_for_thread, stop_for_thread, interval, command_rx))
             .ok();
 
         Self {
             latest,
             stop,
+            commands,
             handle,
         }
     }
@@ -66,6 +163,21 @@ impl Sampler {
             .read()
             .map(|guard| Arc::clone(&guard))
             .unwrap_or_default()
+    }
+
+    /// Switches the firmware performance mode. Blocks until the worker answers
+    /// (or a 5 second timeout expires) so callers get a definite result.
+    pub fn set_system_mode(&self, mode: SystemMode) -> Result<(), ControlError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.commands
+            .send(Command::SetSystemMode {
+                mode,
+                reply: reply_tx,
+            })
+            .map_err(|_| ControlError::WorkerGone)?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| ControlError::Timeout)?
     }
 }
 
@@ -78,7 +190,12 @@ impl Drop for Sampler {
     }
 }
 
-fn run_sampler(latest: Arc<RwLock<Arc<Snapshot>>>, stop: Arc<AtomicBool>, interval: Duration) {
+fn run_sampler(
+    latest: Arc<RwLock<Arc<Snapshot>>>,
+    stop: Arc<AtomicBool>,
+    interval: Duration,
+    commands: Receiver<Command>,
+) {
     let mut system = SystemSampler::new();
     let host = system.host().clone();
 
@@ -93,17 +210,27 @@ fn run_sampler(latest: Arc<RwLock<Arc<Snapshot>>>, stop: Arc<AtomicBool>, interv
             ..VendorInfo::default()
         },
     };
-    let mut last_vendor_poll = std::time::Instant::now();
+    let mut last_vendor_poll = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
-        let tick = std::time::Instant::now();
+        let tick = Instant::now();
+
+        while let Ok(command) = commands.try_recv() {
+            handle_command(
+                command,
+                &vendor,
+                &mut vendor_info,
+                &latest,
+                &mut last_vendor_poll,
+            );
+        }
 
         // Re-read vendor values every 3 seconds; basic telemetry refreshes each tick.
         if vendor.is_some() && last_vendor_poll.elapsed() >= Duration::from_secs(3) {
             if let Some(connection) = &vendor {
                 vendor_info = connection.read_info();
             }
-            last_vendor_poll = std::time::Instant::now();
+            last_vendor_poll = Instant::now();
         }
 
         let snapshot = Snapshot {
@@ -116,13 +243,58 @@ fn run_sampler(latest: Arc<RwLock<Arc<Snapshot>>>, stop: Arc<AtomicBool>, interv
             *guard = Arc::new(snapshot);
         }
 
-        // Sleep in short slices so dropping the sampler is responsive.
-        let mut remaining = interval.saturating_sub(tick.elapsed());
-        while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
-            let slice = remaining.min(Duration::from_millis(100));
-            std::thread::sleep(slice);
-            remaining = remaining.saturating_sub(slice);
+        // Wait for the next tick while staying responsive to control commands.
+        let deadline = tick + interval;
+        while !stop.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            match commands.recv_timeout(remaining.min(Duration::from_millis(100))) {
+                Ok(command) => handle_command(
+                    command,
+                    &vendor,
+                    &mut vendor_info,
+                    &latest,
+                    &mut last_vendor_poll,
+                ),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(remaining.min(Duration::from_millis(100)));
+                }
+            }
         }
+    }
+}
+
+fn handle_command(
+    command: Command,
+    vendor: &Option<VendorWmi>,
+    vendor_info: &mut VendorInfo,
+    latest: &Arc<RwLock<Arc<Snapshot>>>,
+    last_vendor_poll: &mut Instant,
+) {
+    match command {
+        Command::SetSystemMode { mode, reply } => {
+            let result = apply_system_mode(mode, vendor, vendor_info);
+            if result.is_ok() {
+                *last_vendor_poll = Instant::now();
+                publish_vendor(latest, vendor_info);
+            }
+            let _ = reply.send(result);
+        }
+    }
+}
+
+/// Replaces the vendor part of the newest snapshot so the UI reflects a write
+/// immediately instead of waiting for the next sampling tick.
+fn publish_vendor(latest: &Arc<RwLock<Arc<Snapshot>>>, vendor_info: &VendorInfo) {
+    if let Ok(mut guard) = latest.write() {
+        let mut next = (**guard).clone();
+        next.vendor = vendor_info.clone();
+        next.sampled_at_unix_ms = unix_ms_now();
+        *guard = Arc::new(next);
     }
 }
 
@@ -208,16 +380,41 @@ mod tests {
     }
 
     #[test]
+    fn mode_switch_requires_admin_ac_power_and_non_type_c() {
+        assert_eq!(
+            validate_mode_change(false, PowerSource::Ac, Some(AcType::CircularJack)),
+            Err(ControlError::VendorUnavailable)
+        );
+        assert_eq!(
+            validate_mode_change(true, PowerSource::Battery, None),
+            Err(ControlError::BatteryOnly)
+        );
+        assert_eq!(
+            validate_mode_change(true, PowerSource::Unknown, None),
+            Err(ControlError::PowerUnknown)
+        );
+        assert_eq!(
+            validate_mode_change(true, PowerSource::Ac, Some(AcType::TypeC)),
+            Err(ControlError::TypeCPower)
+        );
+        assert_eq!(
+            validate_mode_change(true, PowerSource::Ac, Some(AcType::CircularJack)),
+            Ok(())
+        );
+        assert_eq!(validate_mode_change(true, PowerSource::Ac, None), Ok(()));
+    }
+
+    #[test]
     fn sampler_publishes_a_snapshot() {
         let sampler = Sampler::start(Duration::from_millis(250));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let snapshot = sampler.latest();
             if !snapshot.is_loading() {
                 assert!(!snapshot.host.cpu_brand.is_empty() || !snapshot.host.os_name.is_empty());
                 break;
             }
-            if std::time::Instant::now() > deadline {
+            if Instant::now() > deadline {
                 panic!("sampler did not publish a snapshot in time");
             }
             std::thread::sleep(Duration::from_millis(100));

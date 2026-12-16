@@ -3523,7 +3523,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jiaolong-control"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "jlc-app",
@@ -3645,16 +3645,17 @@ dependencies = [
 
 [[package]]
 name = "jlc-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jlc-core",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "jlc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "sysinfo 0.40.5",
@@ -3665,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "jlc-view-logic"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "jni-sys"

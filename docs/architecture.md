@@ -58,7 +58,28 @@ v0.1 使用的只读方法：
 | 19 | `SystemAcType` | `OutData[4]`：`1` USB-C / `2` 圆口 |
 | 21 | `MaxFanSpeed` | `OutData[4]`：最高风扇档位（如 35） |
 
-`jlc-core::vendor::VendorWmi` 中已经预留了写入方法（`set_system_mode`、`set_max_fan_level`、`set_max_fan_switch`），但 **v0.1 的界面不会调用它们**。
+写入方法定义在 `jlc-core::vendor::VendorWmi`（`set_system_mode`、`set_max_fan_level`、`set_max_fan_switch`）。v0.2 只开放了 **`SystemPerMode`（方法 8）** 的切换；其余写入方法尚未被 UI 调用。
+
+## 控制命令通道（v0.2）
+
+`VendorWmi` 的 WMI 连接绑定在采样线程上，因此写操作也必须在同一线程执行：
+
+```text
+GPUI 点击模式卡片
+   │ Sampler::set_system_mode(mode)   （同步等待，5 秒超时）
+   ▼
+mpsc::Sender<Command::SetSystemMode> ──► 采样线程
+                                          ├─ validate_mode_change()
+                                          │    ├─ 厂商接口可用？
+                                          │    ├─ 当前为交流电源？
+                                          │    └─ 不是 USB-C 供电？
+                                          ├─ vendor.set_system_mode(mode)
+                                          ├─ vendor.read_info() 读回校验
+                                          └─ publish_vendor() 立即更新快照
+   ◄── Result<(), ControlError> ──────────┘
+```
+
+纯规则函数 `validate_mode_change()` 有单元测试覆盖（不可用 / 电池 / 电源未知 / USB-C / 交流+圆口）。UI 在失败时显示提示条；成功后以读回快照中的固件模式为准。
 
 ### 权限
 
@@ -66,14 +87,14 @@ v0.1 使用的只读方法：
 - 采样器会捕获该错误并标记 `VendorInfo::available = false`，界面显示“需要管理员权限”并保留系统遥测。
 - 不静默吞掉错误：`VendorInfo::error` 保留原始信息，方便排查。
 
-## 后续写入控制的安全要求
+## 写入控制的安全要求
 
-在 v0.2 接入写入前，必须满足：
+v0.2 的模式切换已实现第 1、4 条；其余写入（风扇、功耗墙、显卡时钟）在接入前必须满足全部要求：
 
-1. **AC / Type-C 门控**：沿用原版规则——非 AC 不切换性能模式；Type-C 供电场景不切换狂飙/游戏/办公模式。
-2. **退出复位**：模式切换、风扇上限、显卡核心时钟、自定义功耗墙在程序退出、用户注销/关机时必须恢复默认（参考原版 `ShutdownButton` 的复位序列）。
+1. **AC / Type-C 门控**（已用于模式切换）：非 AC 不切换性能模式；USB-C 供电时不切换狂飙/游戏/办公模式。
+2. **退出复位**：风扇上限、显卡核心时钟、自定义功耗墙在程序退出、用户注销/关机时必须恢复默认（参考原版 `ShutdownButton` 的复位序列）。
 3. **写前校验**：滑块范围与固件能力匹配（如 SPL 范围取决于 CPU：R7 75–85 W / R9 95–105 W）。
-4. **失败回滚**：写入失败时 UI 状态必须回到真实读回值，不能假装成功。
+4. **失败回滚**（已用于模式切换）：写入后读回真实模式；失败时 UI 不能假装成功。
 5. **不留下“半写入”状态**：自定义模式退出时同步恢复显卡核心时钟与风扇策略。
 6. **审计日志**：每次写入记录方法号、参数、结果（不记录隐私数据）。
 
@@ -86,6 +107,6 @@ v0.1 使用的只读方法：
 | 分层 | `argus-core` / `argus-app` / `argus-view-logic` / `src-gpui` | `jlc-core` / `jlc-app` / `jlc-view-logic` / `src-gpui` |
 | 数据发布 | 采样线程 → `Arc<Snapshot>` | 相同 |
 | 提权 | 可选特权服务 + PawnIO | 当前直接要求管理员读取 ACPI-WMI；后续可评估独立特权 helper |
-| 写入硬件 | 基本只读（进程操作除外） | 规划中，需执行上面的安全清单 |
+| 写入硬件 | 基本只读（进程操作除外） | v0.2 已接入固件模式切换；其余写入按上面的安全清单推进 |
 
 Argus 使用 AGPL-3.0 许可；本项目仅参考其公开文档中的架构描述，未复制其源代码。

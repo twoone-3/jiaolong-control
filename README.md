@@ -7,16 +7,20 @@
 
 ## 当前状态
 
-**v0.1.0 早期预览 · 只读监测**。这一版先把“骨架”立起来：
+**v0.2.0 早期预览 · 模式切换已接入**。
 
 - 原生 Windows 窗口（Rust + GPUI Kit，自绘纯黑标题栏，无 WebView / .NET 运行时依赖）
 - 每 1 秒刷新系统遥测：CPU 使用率 / 频率、内存、主硬盘、供电与电池状态
 - 设备信息：处理器、显卡、操作系统、核心 / 线程数、主机名、运行时间
-- 通过厂商 **ACPI-WMI**（`MICommonInterface` / `MiInterface`）**只读**获取：固件当前模式、CPU / GPU 风扇转速、风扇上限档位、供电接口类型
-- 四个性能模式（狂飙 / 游戏 / 办公 / 自定义）的配色视图：红 `#FF5252`、橙 `#FF8A5B`、蓝 `#4CC2FF`、紫 `#A78BFA`
+- 通过厂商 **ACPI-WMI**（`MICommonInterface` / `MiInterface`）读取：固件当前模式、CPU / GPU 风扇转速、风扇上限档位、供电接口类型
+- **点击模式卡片切换固件性能模式**（狂飙 / 游戏 / 办公）：
+  - 仅交流电源下允许切换；USB-C 供电时拒绝切换（沿用原版控制中心规则）
+  - 写入后读回固件模式校验；失败会回滚 UI 并显示提示条
+  - 非管理员或接口不可用时给出明确错误提示，不会假装切换成功
+- 四个性能模式（狂飙 / 游戏 / 办公 / 自定义）的配色：红 `#FF5252`、橙 `#FF8A5B`、蓝 `#4CC2FF`、紫 `#A78BFA`
 - 没有管理员权限时自动降级为“仅系统遥测”，并在界面上给出明确提示
 
-**还没做**（见 [路线图](docs/roadmap.md)）：模式切换、风扇上限/曲线写入、自定义调参、托盘常驻、开机自启、安装包与代码签名。v0.1 不会向硬件写入任何数据。
+**还没做**（见 [路线图](docs/roadmap.md)）：风扇上限/曲线写入、自定义调参、托盘常驻、开机自启、安装包与代码签名。v0.2 唯一会写入硬件的是 `SystemPerMode`（模式切换）。
 
 ## 技术栈
 
@@ -85,13 +89,13 @@ cargo test --workspace
 cargo build --release -p jiaolong-control
 ```
 
-> 发布构建使用了 LTO + strip，首次编译会比较慢。
+> 发布构建使用了 LTO + strip，首次编译会比较慢；release 版本不显示控制台窗口，调试日志可通过 `RUST_LOG=debug` 在 debug 构建中查看。
 
 ### 读取固件状态需要管理员权限
 
 厂商 ACPI-WMI 实例 `ACPI\PNP0C14\MIFS_0` 需要管理员权限；非管理员运行时 `MiInterface` 会返回 `0x80041003`（访问被拒绝）。此时界面显示“需要管理员权限”，但系统遥测仍然可用。请以管理员身份启动 `jiaolong-control.exe` 来读取固件模式与风扇状态。
 
-> v0.1 是只读实现；以管理员运行不会修改任何硬件设置。
+> 以管理员身份运行后，点击模式卡片即可切换固件性能模式（会校验 AC / USB-C 供电条件并读回固件状态）。风扇上限、功耗墙、显卡时钟等其余设置目前仍是只读。
 
 ## 已验证环境
 
@@ -120,4 +124,4 @@ cargo build --release -p jiaolong-control
 
 ### English summary
 
-**JiaoLong Control** is an experimental Rust rewrite of a gaming-laptop control center for Mechrevo JiaoLong laptops, built with **GPUI Kit** (the same native Rust UI stack used by Argus) and `windows-rs` / `wmi`. v0.1 is a **read-only telemetry preview**: system metrics, device info, power state and vendor ACPI-WMI status (firmware mode, fan RPM, fan limit, adapter type; admin required). Hardware write controls, tray support and packaging are on the roadmap. Licensed under Apache-2.0.
+**JiaoLong Control** is an experimental Rust rewrite of a gaming-laptop control center for Mechrevo JiaoLong laptops, built with **GPUI Kit** (the same native Rust UI stack used by Argus) and `windows-rs` / `wmi`. v0.2 adds **firmware performance-mode switching** (with AC / USB-C safety gates and read-back verification) on top of the read-only telemetry preview: system metrics, device info, power state and vendor ACPI-WMI status (firmware mode, fan RPM, fan limit, adapter type; admin required). Fan control, custom tuning, tray support and packaging are on the roadmap. Licensed under Apache-2.0.

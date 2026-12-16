@@ -12,9 +12,46 @@ use jlc_view_logic::{self as vl, ModeId, ModeSpec};
 
 use crate::theme::{self, c};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    Info,
+    Success,
+    Error,
+}
+
+struct Notice {
+    kind: NoticeKind,
+    text: String,
+}
+
+impl Notice {
+    fn info(text: impl Into<String>) -> Self {
+        Self {
+            kind: NoticeKind::Info,
+            text: text.into(),
+        }
+    }
+
+    fn success(text: impl Into<String>) -> Self {
+        Self {
+            kind: NoticeKind::Success,
+            text: text.into(),
+        }
+    }
+
+    fn error(text: impl Into<String>) -> Self {
+        Self {
+            kind: NoticeKind::Error,
+            text: text.into(),
+        }
+    }
+}
+
 pub struct Dashboard {
     sampler: Sampler,
     snapshot: Arc<Snapshot>,
+    notice: Option<Notice>,
+    notice_seq: u64,
 }
 
 impl Dashboard {
@@ -44,7 +81,48 @@ impl Dashboard {
         })
         .detach();
 
-        Self { sampler, snapshot }
+        Self {
+            sampler,
+            snapshot,
+            notice: None,
+            notice_seq: 0,
+        }
+    }
+
+    fn set_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        self.notice = Some(notice);
+        self.notice_seq = self.notice_seq.wrapping_add(1);
+        let seq = self.notice_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.notice_seq == seq {
+                    this.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn switch_mode(&mut self, id: ModeId, cx: &mut Context<Self>) {
+        let Some(mode) = system_mode_for(id) else {
+            self.set_notice(Notice::info("自定义模式调参将在 v0.3 版本接入。"), cx);
+            return;
+        };
+        let title = vl::mode_spec(id).title_zh;
+        if self.snapshot.vendor.mode == Some(mode) {
+            self.set_notice(Notice::info(format!("当前已经是{title}")), cx);
+            return;
+        }
+        match self.sampler.set_system_mode(mode) {
+            Ok(()) => {
+                self.snapshot = self.sampler.latest();
+                self.set_notice(Notice::success(format!("已切换到{title}")), cx);
+            }
+            Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
+        }
     }
 
     fn active_mode(&self) -> Option<ModeId> {
@@ -218,7 +296,7 @@ impl Dashboard {
                         div()
                             .text_size(px(9.))
                             .text_color(c(theme::MUTED))
-                            .child("v0.1.0 · 只读预览"),
+                            .child("v0.2.0 · 原生重写"),
                     )
                     .child(
                         div()
@@ -527,16 +605,9 @@ impl Dashboard {
             )
     }
 
-    fn modes_card(&self) -> Div {
+    fn modes_card(&self, cx: &mut Context<Self>) -> Div {
         let current = self.active_mode();
         let specs = vl::modes();
-        let row = |a: ModeSpec, b: ModeSpec| {
-            div()
-                .flex()
-                .gap(px(8.))
-                .child(mode_card(a, Some(a.id) == current))
-                .child(mode_card(b, Some(b.id) == current))
-        };
 
         theme::card()
             .w(px(440.))
@@ -547,7 +618,7 @@ impl Dashboard {
                     .items_center()
                     .justify_between()
                     .child(card_header("性能模式", "FIRMWARE MODE", c(theme::ACCENT)))
-                    .child(readonly_badge()),
+                    .child(self.mode_badge()),
             )
             .child(
                 div()
@@ -555,18 +626,125 @@ impl Dashboard {
                     .flex_col()
                     .gap(px(8.))
                     .mt(px(16.))
-                    .child(row(specs[0], specs[1]))
-                    .child(row(specs[2], specs[3])),
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(self.mode_card(specs[0], current, cx))
+                            .child(self.mode_card(specs[1], current, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(self.mode_card(specs[2], current, cx))
+                            .child(self.mode_card(specs[3], current, cx)),
+                    ),
             )
             .child(
                 div()
                     .mt(px(12.))
                     .text_size(px(9.))
                     .text_color(c(theme::MUTED))
+                    .child("点击卡片切换固件模式；需要管理员权限并连接电源适配器（USB-C 供电时不支持）。"),
+            )
+    }
+
+    fn mode_badge(&self) -> Div {
+        let available = self.snapshot.is_vendor_available();
+        div()
+            .px(px(7.))
+            .py(px(2.))
+            .bg(c(theme::CONTROL))
+            .border_1()
+            .border_color(c(theme::BORDER))
+            .rounded(px(2.))
+            .text_size(px(8.5))
+            .text_color(if available {
+                c(theme::SUCCESS)
+            } else {
+                c(theme::SECONDARY)
+            })
+            .child(if available {
+                "可切换"
+            } else {
+                "只读预览"
+            })
+    }
+
+    fn mode_card(
+        &self,
+        spec: ModeSpec,
+        current: Option<ModeId>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = Some(spec.id) == current;
+        let color = theme::mode_color(spec.color);
+        let bg = if selected {
+            theme::mode_tint(spec.color)
+        } else {
+            c(theme::CARD_ALT)
+        };
+        let border = if selected { color } else { c(theme::BORDER) };
+
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .flex_1()
+            .p(px(12.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .rounded(px(2.))
+            .id(spec.title_en)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().w(px(3.)).h(px(13.)).bg(color))
                     .child(
-                        "固件当前模式高亮显示；v0.1 为只读监测，以管理员身份运行可读取固件状态。",
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(color)
+                            .child(spec.title_zh),
+                    )
+                    .child(
+                        div()
+                            .ml_auto()
+                            .text_size(px(7.5))
+                            .text_color(c(theme::MUTED))
+                            .child(spec.title_en),
                     ),
             )
+            .child(
+                div()
+                    .text_size(px(9.))
+                    .text_color(c(theme::SECONDARY))
+                    .child(spec.description_zh),
+            );
+
+        if spec.id == ModeId::Custom {
+            card.cursor_default().child(
+                div()
+                    .text_size(px(8.))
+                    .text_color(c(theme::MUTED))
+                    .child("自定义调参 v0.3 接入"),
+            )
+        } else {
+            let id = spec.id;
+            card.cursor_pointer()
+                .hover(move |style| style.border_color(color).bg(theme::mode_tint(spec.color)))
+                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                    this.switch_mode(id, cx);
+                }))
+        }
     }
 
     fn fan_power_card(&self) -> Div {
@@ -644,7 +822,28 @@ impl Dashboard {
 }
 
 impl Render for Dashboard {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .p(px(24.))
+            .child(self.hero());
+        if let Some(notice) = &self.notice {
+            content = content.child(notice_banner(notice));
+        }
+        let content = content
+            .child(self.metric_cards())
+            .child(
+                div()
+                    .flex()
+                    .gap(px(16.))
+                    .items_stretch()
+                    .child(self.device_card())
+                    .child(self.modes_card(cx)),
+            )
+            .child(self.fan_power_card());
+
         div()
             .flex()
             .flex_col()
@@ -667,24 +866,7 @@ impl Render for Dashboard {
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_y_scroll()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(16.))
-                                    .p(px(24.))
-                                    .child(self.hero())
-                                    .child(self.metric_cards())
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap(px(16.))
-                                            .items_stretch()
-                                            .child(self.device_card())
-                                            .child(self.modes_card()),
-                                    )
-                                    .child(self.fan_power_card()),
-                            ),
+                            .child(content),
                     ),
             )
     }
@@ -807,17 +989,38 @@ fn pill(label: String, dot: Rgba) -> Div {
         )
 }
 
-fn readonly_badge() -> Div {
+fn notice_banner(notice: &Notice) -> Div {
+    let color = match notice.kind {
+        NoticeKind::Info => c(theme::ACCENT),
+        NoticeKind::Success => c(theme::SUCCESS),
+        NoticeKind::Error => c(theme::DANGER),
+    };
     div()
-        .px(px(7.))
-        .py(px(2.))
-        .bg(c(theme::CONTROL))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(9.))
+        .bg(c(theme::CARD_ALT))
         .border_1()
-        .border_color(c(theme::BORDER))
+        .border_color(color.opacity(0.5))
         .rounded(px(2.))
-        .text_size(px(8.5))
-        .text_color(c(theme::SECONDARY))
-        .child("只读预览")
+        .child(div().size(px(6.)).rounded_full().bg(color))
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(c(theme::TEXT))
+                .child(notice.text.clone()),
+        )
+}
+
+fn system_mode_for(id: ModeId) -> Option<SystemMode> {
+    match id {
+        ModeId::Performance => Some(SystemMode::Performance),
+        ModeId::Balance => Some(SystemMode::Balance),
+        ModeId::Quiet => Some(SystemMode::Quiet),
+        ModeId::Custom => None,
+    }
 }
 
 fn nav_item(label: &'static str, active: bool, soon: bool) -> Div {
@@ -862,56 +1065,4 @@ fn core_label(host: &jlc_core::HostInfo) -> String {
         Some(physical) => format!("{physical} 核 / {} 线程", host.logical_cores),
         None => format!("{} 线程", host.logical_cores),
     }
-}
-
-fn mode_card(spec: ModeSpec, current: bool) -> Div {
-    let color = theme::mode_color(spec.color);
-    let bg = if current {
-        theme::mode_tint(spec.color)
-    } else {
-        c(theme::CARD_ALT)
-    };
-    let border = if current { color } else { c(theme::BORDER) };
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .flex_1()
-        .p(px(12.))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .rounded(px(2.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(div().w(px(3.)).h(px(13.)).bg(color))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(if current {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(color)
-                        .child(spec.title_zh),
-                )
-                .child(
-                    div()
-                        .ml_auto()
-                        .text_size(px(7.5))
-                        .text_color(c(theme::MUTED))
-                        .child(spec.title_en),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(9.))
-                .text_color(c(theme::SECONDARY))
-                .child(spec.description_zh),
-        )
 }
