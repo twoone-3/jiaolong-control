@@ -1,0 +1,27 @@
+JiaoLong Control
+Copyright 2026 JiaoLong Control contributors
+
+This project is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party acknowledgements
+----------------------------
+
+- GPUI Kit (https://github.com/longbridge/gpui-kit) and GPUI
+  (https://github.com/zed-industries/zed), Apache-2.0 — the native Rust UI
+  framework used by src-gpui.
+- Argus (https://github.com/Ray-lea/Argus), AGPL-3.0 — architecture and
+  engineering approach were used as public documentation reference only; no
+  Argus source code is copied into this repository.
+- windows-rs (https://github.com/microsoft/windows-rs), MIT OR Apache-2.0.
+- wmi-rs (https://github.com/ohadravid/wmi-rs), MIT OR Apache-2.0.
+- sysinfo (https://github.com/GuillaumeGomez/sysinfo), MIT.
+- serde / serde_json, MIT OR Apache-2.0.
+- tracing / tracing-subscriber, MIT.
+
+Vendor hardware interface
+-------------------------
+
+The ACPI-WMI method numbers and packet layout in crates/jlc-core/src/vendor.rs
+describe the interoperability interface exposed by the laptop firmware
+(MICommonInterface / MiInterface). No vendor binaries, drivers, icons or
+decompiled source are included in this repository.

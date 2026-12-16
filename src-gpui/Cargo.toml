@@ -1,0 +1,20 @@
+[package]
+name = "jiaolong-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native GPUI Kit desktop shell for JiaoLong Control"
+
+[[bin]]
+name = "jiaolong-control"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+jlc-app = { path = "../crates/jlc-app" }
+jlc-core = { path = "../crates/jlc-core" }
+jlc-view-logic = { path = "../crates/jlc-view-logic" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

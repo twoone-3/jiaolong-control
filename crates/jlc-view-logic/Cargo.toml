@@ -1,0 +1,8 @@
+[package]
+name = "jlc-view-logic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure presentation logic shared by the JiaoLong Control UI (no OS or UI dependencies)"
+
+[dependencies]

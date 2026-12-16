@@ -1,0 +1,11 @@
+[package]
+name = "jlc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Application orchestration, sampling scheduling and persisted settings"
+
+[dependencies]
+jlc-core = { path = "../jlc-core" }
+serde.workspace = true
+serde_json.workspace = true

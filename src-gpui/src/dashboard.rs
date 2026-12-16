@@ -1,0 +1,917 @@
+//! The GPUI Kit dashboard view.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::TitleBar;
+use gpui_kit::component::label::Label;
+use gpui_kit::*;
+use jlc_app::{AppSettings, Sampler, Snapshot};
+use jlc_core::{AcType, PowerSource, SystemMode};
+use jlc_view_logic::{self as vl, ModeId, ModeSpec};
+
+use crate::theme::{self, c};
+
+pub struct Dashboard {
+    sampler: Sampler,
+    snapshot: Arc<Snapshot>,
+}
+
+impl Dashboard {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let settings = AppSettings::load();
+        let sampler = Sampler::start(settings.interval());
+        let snapshot = sampler.latest();
+
+        // Mirror the latest immutable snapshot into the view at 2 Hz. The
+        // sampler thread itself polls at the configured interval.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    let next = this.sampler.latest();
+                    if next.sampled_at_unix_ms != this.snapshot.sampled_at_unix_ms {
+                        this.snapshot = next;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self { sampler, snapshot }
+    }
+
+    fn active_mode(&self) -> Option<ModeId> {
+        self.snapshot.vendor.mode.map(|mode| match mode {
+            SystemMode::Performance => ModeId::Performance,
+            SystemMode::Balance => ModeId::Balance,
+            SystemMode::Quiet => ModeId::Quiet,
+        })
+    }
+
+    /// WMI returns `WBEM_E_ACCESS_DENIED` (0x80041003) when the vendor ACPI
+    /// interface is present but the process is not elevated.
+    fn vendor_error_is_access_denied(&self) -> bool {
+        self.snapshot
+            .vendor
+            .error
+            .as_deref()
+            .map(|err| {
+                err.contains("0x80041003") || err.to_ascii_lowercase().contains("access denied")
+            })
+            .unwrap_or(false)
+    }
+
+    fn vendor_label(&self) -> String {
+        if self.snapshot.is_loading() {
+            return "正在连接硬件…".to_string();
+        }
+        if self.snapshot.is_vendor_available() {
+            "硬件接口已连接".to_string()
+        } else if self.vendor_error_is_access_denied() {
+            "需要管理员权限".to_string()
+        } else {
+            "标准模式（仅系统遥测）".to_string()
+        }
+    }
+
+    fn vendor_dot(&self) -> Rgba {
+        if self.snapshot.is_vendor_available() {
+            c(theme::SUCCESS)
+        } else if self.snapshot.is_loading() {
+            c(theme::MUTED)
+        } else {
+            c(theme::WARN)
+        }
+    }
+
+    fn title_bar(&self) -> TitleBar {
+        let current = self.active_mode().map(vl::mode_spec);
+        let mode_color = current
+            .map(|spec| theme::mode_color(spec.color))
+            .unwrap_or_else(|| c(theme::MUTED));
+        let mode_label = current
+            .map(|spec| spec.title_zh.to_string())
+            .unwrap_or_else(|| "固件模式未连接".to_string());
+        let mut mode_group = div().flex().items_center().gap(px(5.)).child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(mode_color)
+                .child(mode_label),
+        );
+        if current.is_some() {
+            mode_group = mode_group.child(
+                div()
+                    .text_size(px(8.5))
+                    .text_color(c(theme::SECONDARY))
+                    .child("模式"),
+            );
+        }
+
+        TitleBar::new()
+            .bg(c(theme::PAGE))
+            .border_color(c(theme::DIVIDER))
+            .text_color(c(theme::TEXT))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .w_full()
+                    .pr(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(20.))
+                                    .rounded(px(4.))
+                                    .bg(c(theme::ACCENT))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(c(theme::PAGE))
+                                    .child("JL"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        Label::new("蛟龙控制中心")
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(7.))
+                                            .text_color(c(theme::MUTED))
+                                            .child("JIAOLONG · CONTROL CENTER"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .child(mode_group)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(div().size(px(5.)).rounded_full().bg(self.vendor_dot()))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.))
+                                            .text_color(c(theme::SECONDARY))
+                                            .child(self.vendor_label()),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn sidebar(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .w(px(200.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(c(theme::SURFACE))
+            .border_r_1()
+            .border_color(c(theme::DIVIDER))
+            .py(px(18.))
+            .px(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(nav_item("概览", true, false))
+                    .child(nav_item("性能模式", false, true))
+                    .child(nav_item("风扇曲线", false, true))
+                    .child(nav_item("自定义调参", false, true))
+                    .child(nav_item("设置", false, true)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .pl(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(c(theme::MUTED))
+                            .child("v0.1.0 · 只读预览"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(c(theme::MUTED))
+                            .child("Rust + GPUI Kit"),
+                    ),
+            )
+    }
+
+    fn hero(&self) -> Div {
+        let host = &self.snapshot.host;
+        let power = self.snapshot.telemetry.power;
+        let (power_label, power_color) = match power.source {
+            PowerSource::Ac => ("交流电源", c(theme::SUCCESS)),
+            PowerSource::Battery => ("电池供电", c(theme::WARN)),
+            PowerSource::Unknown => ("电源未知", c(theme::MUTED)),
+        };
+        let battery_suffix = match (power.source, power.battery_percent) {
+            (PowerSource::Battery, Some(percent)) => format!(" · {percent}%"),
+            _ => String::new(),
+        };
+        let subtitle = if host.hostname.is_empty() && host.os_name.is_empty() {
+            "正在读取系统信息…".to_string()
+        } else if host.os_version.is_empty() {
+            format!("{} · {}", host.hostname, host.os_name)
+        } else {
+            format!("{} · {} {}", host.hostname, host.os_name, host.os_version)
+        };
+
+        div()
+            .flex()
+            .items_end()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(theme::TEXT))
+                            .child("系统概览"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(c(theme::SECONDARY))
+                            .child(subtitle),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(pill(format!("{power_label}{battery_suffix}"), power_color))
+                    .child(pill(self.vendor_label(), self.vendor_dot())),
+            )
+    }
+
+    fn metric_cards(&self) -> Div {
+        let t = &self.snapshot.telemetry;
+        let host = &self.snapshot.host;
+
+        let cpu = theme::card()
+            .flex_1()
+            .child(card_header("处理器", "PROCESSOR", c(theme::ACCENT)))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .mt(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(28.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(theme::TEXT))
+                                    .child(vl::format_percent(t.cpu_usage_percent)),
+                            )
+                            .child(
+                                div()
+                                    .pb(px(4.))
+                                    .text_size(px(10.))
+                                    .text_color(c(theme::SECONDARY))
+                                    .child(format!(
+                                        "{:.2} GHz",
+                                        t.cpu_frequency_mhz as f32 / 1000.0
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pb(px(5.))
+                            .text_size(px(9.5))
+                            .text_color(c(theme::MUTED))
+                            .child(core_label(host)),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(12.))
+                    .child(progress(t.cpu_usage_percent / 100.0, c(theme::ACCENT))),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .text_size(px(9.5))
+                    .text_color(c(theme::MUTED))
+                    .child(if host.cpu_brand.is_empty() {
+                        "正在读取处理器型号…".to_string()
+                    } else {
+                        host.cpu_brand.clone()
+                    }),
+            );
+
+        let mem = theme::card()
+            .flex_1()
+            .child(card_header("内存", "MEMORY", c(theme::ACCENT)))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .mt(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(28.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(theme::TEXT))
+                                    .child(vl::format_percent(t.memory_percent())),
+                            )
+                            .child(
+                                div()
+                                    .pb(px(4.))
+                                    .text_size(px(10.))
+                                    .text_color(c(theme::SECONDARY))
+                                    .child(format!("{} GB", vl::format_gb(t.memory_total_bytes))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pb(px(5.))
+                            .text_size(px(9.5))
+                            .text_color(c(theme::MUTED))
+                            .child(format!("已用 {} GB", vl::format_gb(t.memory_used_bytes))),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(12.))
+                    .child(progress(t.memory_percent() / 100.0, c(theme::ACCENT))),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .text_size(px(9.5))
+                    .text_color(c(theme::MUTED))
+                    .child(format!(
+                        "可用 {} GB · 交换 {} GB",
+                        vl::format_gb(t.memory_total_bytes.saturating_sub(t.memory_used_bytes)),
+                        vl::format_gb(t.swap_total_bytes)
+                    )),
+            );
+
+        let disk = t.primary_disk.clone();
+        let disk_card = theme::card()
+            .flex_1()
+            .child(card_header("主硬盘", "STORAGE", c(theme::ACCENT)))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .mt(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(28.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(theme::TEXT))
+                                    .child(match &disk {
+                                        Some(d) => vl::format_percent(d.used_percent()),
+                                        None => "—".to_string(),
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .pb(px(4.))
+                                    .text_size(px(10.))
+                                    .text_color(c(theme::SECONDARY))
+                                    .child(match &disk {
+                                        Some(d) => {
+                                            format!("可用 {} GB", vl::format_gb(d.available_bytes))
+                                        }
+                                        None => "未检测到磁盘".to_string(),
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pb(px(5.))
+                            .text_size(px(9.5))
+                            .text_color(c(theme::MUTED))
+                            .child(match &disk {
+                                Some(d) => d.mount_point.clone(),
+                                None => "—".to_string(),
+                            }),
+                    ),
+            )
+            .child(
+                div().mt(px(12.)).child(progress(
+                    disk.as_ref()
+                        .map(|d| d.used_percent() / 100.0)
+                        .unwrap_or(0.0),
+                    c(theme::ACCENT),
+                )),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .text_size(px(9.5))
+                    .text_color(c(theme::MUTED))
+                    .child(match &disk {
+                        Some(d) => format!(
+                            "总容量 {} GB · {}",
+                            vl::format_gb(d.total_bytes),
+                            d.file_system
+                        ),
+                        None => "—".to_string(),
+                    }),
+            );
+
+        div()
+            .flex()
+            .gap(px(16.))
+            .child(cpu)
+            .child(mem)
+            .child(disk_card)
+    }
+
+    fn device_card(&self) -> Div {
+        let host = &self.snapshot.host;
+        let t = &self.snapshot.telemetry;
+        let cpu_brand = if host.cpu_brand.is_empty() {
+            "正在读取…".to_string()
+        } else {
+            host.cpu_brand.clone()
+        };
+        let gpu = host
+            .gpu_name
+            .clone()
+            .unwrap_or_else(|| "未检测到显卡信息".to_string());
+        let os = if host.os_version.is_empty() {
+            host.os_name.clone()
+        } else {
+            format!("{} {}", host.os_name, host.os_version)
+        };
+        let cores = match host.physical_cores {
+            Some(physical) => format!("{physical} 核 / {} 线程", host.logical_cores),
+            None => format!("{} 线程", host.logical_cores),
+        };
+
+        theme::card()
+            .flex_1()
+            .child(card_header("设备信息", "DEVICE", c(theme::ACCENT)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .mt(px(16.))
+                    .child(info_row("处理器", cpu_brand))
+                    .child(info_row("显卡", gpu))
+                    .child(info_row(
+                        "操作系统",
+                        if os.is_empty() { "—".to_string() } else { os },
+                    ))
+                    .child(info_row("核心 / 线程", cores))
+                    .child(info_row(
+                        "主机名",
+                        if host.hostname.is_empty() {
+                            "—".to_string()
+                        } else {
+                            host.hostname.clone()
+                        },
+                    ))
+                    .child(info_row("运行时间", vl::format_uptime(t.uptime_secs))),
+            )
+    }
+
+    fn modes_card(&self) -> Div {
+        let current = self.active_mode();
+        let specs = vl::modes();
+        let row = |a: ModeSpec, b: ModeSpec| {
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(mode_card(a, Some(a.id) == current))
+                .child(mode_card(b, Some(b.id) == current))
+        };
+
+        theme::card()
+            .w(px(440.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(card_header("性能模式", "FIRMWARE MODE", c(theme::ACCENT)))
+                    .child(readonly_badge()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .mt(px(16.))
+                    .child(row(specs[0], specs[1]))
+                    .child(row(specs[2], specs[3])),
+            )
+            .child(
+                div()
+                    .mt(px(12.))
+                    .text_size(px(9.))
+                    .text_color(c(theme::MUTED))
+                    .child(
+                        "固件当前模式高亮显示；v0.1 为只读监测，以管理员身份运行可读取固件状态。",
+                    ),
+            )
+    }
+
+    fn fan_power_card(&self) -> Div {
+        let v = &self.snapshot.vendor;
+        let t = &self.snapshot.telemetry;
+
+        let cpu_fan = v
+            .cpu_fan_rpm
+            .map(|rpm| format!("{rpm} RPM"))
+            .unwrap_or_else(|| "—".to_string());
+        let gpu_fan = v
+            .gpu_fan_rpm
+            .map(|rpm| format!("{rpm} RPM"))
+            .unwrap_or_else(|| "—".to_string());
+        let max_fan = v
+            .max_fan_level
+            .map(|level| format!("{level} 档"))
+            .unwrap_or_else(|| "—".to_string());
+        let power_label = match (v.ac_type, t.power.source) {
+            (Some(AcType::TypeC), _) => "USB-C 供电".to_string(),
+            (Some(AcType::CircularJack), _) => "圆口适配器".to_string(),
+            (None, PowerSource::Ac) => "交流电源".to_string(),
+            (None, PowerSource::Battery) => "电池供电".to_string(),
+            (None, PowerSource::Unknown) => "—".to_string(),
+        };
+        let fan_note = if let Some(rpm) = v.cpu_fan_rpm {
+            let percent = (rpm as f32 / 60.0).round();
+            format!("当前约 {percent:.0}%")
+        } else {
+            "等待厂商接口数据".to_string()
+        };
+
+        let status_line = if v.available {
+            "厂商 ACPI-WMI 接口已连接 · 模式与风扇状态每 3 秒刷新".to_string()
+        } else if self.vendor_error_is_access_denied() {
+            "厂商 ACPI-WMI 接口需要管理员权限：以管理员身份运行后可读取固件模式、风扇转速与上限。"
+                .to_string()
+        } else if let Some(err) = &v.error {
+            format!("未检测到厂商 ACPI-WMI 接口：{err}")
+        } else {
+            "未检测到厂商 ACPI-WMI 接口（MICommonInterface）".to_string()
+        };
+
+        theme::card()
+            .child(card_header("风扇与供电", "FAN & POWER", c(theme::ACCENT)))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .mt(px(16.))
+                    .child(stat_tile("CPU 风扇", cpu_fan, fan_note))
+                    .child(stat_tile("GPU 风扇", gpu_fan, "厂商接口未报告".to_string()))
+                    .child(stat_tile(
+                        "风扇上限",
+                        max_fan,
+                        "当前模式允许的最高档位".to_string(),
+                    ))
+                    .child(stat_tile(
+                        "供电方式",
+                        power_label,
+                        t.power
+                            .battery_percent
+                            .map(|p| format!("电池 {p}%"))
+                            .unwrap_or_default(),
+                    )),
+            )
+            .child(
+                div()
+                    .mt(px(12.))
+                    .text_size(px(9.))
+                    .text_color(c(theme::MUTED))
+                    .child(status_line),
+            )
+    }
+}
+
+impl Render for Dashboard {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(c(theme::PAGE))
+            .text_color(c(theme::TEXT))
+            .font_family(theme::FONT)
+            .child(self.title_bar())
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .child(self.sidebar())
+                    .child(
+                        div()
+                            .id("main-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(16.))
+                                    .p(px(24.))
+                                    .child(self.hero())
+                                    .child(self.metric_cards())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap(px(16.))
+                                            .items_stretch()
+                                            .child(self.device_card())
+                                            .child(self.modes_card()),
+                                    )
+                                    .child(self.fan_power_card()),
+                            ),
+                    ),
+            )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small building blocks
+// ---------------------------------------------------------------------------
+
+fn card_header(zh: &'static str, en: &'static str, accent: Rgba) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .child(div().w(px(3.)).h(px(15.)).bg(accent).mr(px(10.)))
+        .child(
+            div()
+                .text_size(px(15.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(theme::TEXT))
+                .child(zh),
+        )
+        .child(
+            div()
+                .text_size(px(9.))
+                .text_color(c(theme::MUTED))
+                .ml(px(10.))
+                .mt(px(2.))
+                .child(en),
+        )
+}
+
+fn progress(fraction: f32, color: Rgba) -> Div {
+    let fraction = fraction.clamp(0.0, 1.0);
+    div()
+        .h(px(4.))
+        .w_full()
+        .bg(c(theme::CONTROL))
+        .rounded(px(2.))
+        .child(
+            div()
+                .h_full()
+                .w(relative(fraction))
+                .bg(color)
+                .rounded(px(2.)),
+        )
+}
+
+fn info_row(label: &'static str, value: String) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(px(16.))
+        .child(
+            div()
+                .w(px(84.))
+                .flex_shrink_0()
+                .text_size(px(10.))
+                .text_color(c(theme::MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(10.5))
+                .text_color(c(theme::TEXT))
+                .child(value),
+        )
+}
+
+fn stat_tile(label: &'static str, value: String, note: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .flex_1()
+        .p(px(14.))
+        .bg(c(theme::CARD_ALT))
+        .border_1()
+        .border_color(c(theme::BORDER))
+        .rounded(px(2.))
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(c(theme::MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(17.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(theme::TEXT))
+                .child(value),
+        )
+        .child(
+            div()
+                .text_size(px(9.))
+                .text_color(c(theme::MUTED))
+                .child(note),
+        )
+}
+
+fn pill(label: String, dot: Rgba) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(5.))
+        .bg(c(theme::CARD_ALT))
+        .border_1()
+        .border_color(c(theme::BORDER))
+        .rounded(px(999.))
+        .child(div().size(px(5.)).rounded_full().bg(dot))
+        .child(
+            div()
+                .text_size(px(9.5))
+                .text_color(c(theme::SECONDARY))
+                .child(label),
+        )
+}
+
+fn readonly_badge() -> Div {
+    div()
+        .px(px(7.))
+        .py(px(2.))
+        .bg(c(theme::CONTROL))
+        .border_1()
+        .border_color(c(theme::BORDER))
+        .rounded(px(2.))
+        .text_size(px(8.5))
+        .text_color(c(theme::SECONDARY))
+        .child("只读预览")
+}
+
+fn nav_item(label: &'static str, active: bool, soon: bool) -> Div {
+    let base = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(34.))
+        .px(px(10.))
+        .rounded(px(2.))
+        .text_size(px(11.5));
+    if active {
+        base.bg(c(theme::CARD))
+            .border_l(px(2.))
+            .border_color(c(theme::ACCENT))
+            .text_color(c(theme::TEXT))
+            .font_weight(FontWeight::MEDIUM)
+            .child(label.to_string())
+    } else {
+        let item = base
+            .text_color(if soon {
+                c(theme::MUTED)
+            } else {
+                c(theme::SECONDARY)
+            })
+            .child(label.to_string());
+        if soon {
+            item.child(
+                div()
+                    .text_size(px(7.5))
+                    .text_color(c(theme::MUTED))
+                    .child("SOON"),
+            )
+        } else {
+            item
+        }
+    }
+}
+
+fn core_label(host: &jlc_core::HostInfo) -> String {
+    match host.physical_cores {
+        Some(physical) => format!("{physical} 核 / {} 线程", host.logical_cores),
+        None => format!("{} 线程", host.logical_cores),
+    }
+}
+
+fn mode_card(spec: ModeSpec, current: bool) -> Div {
+    let color = theme::mode_color(spec.color);
+    let bg = if current {
+        theme::mode_tint(spec.color)
+    } else {
+        c(theme::CARD_ALT)
+    };
+    let border = if current { color } else { c(theme::BORDER) };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .flex_1()
+        .p(px(12.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .rounded(px(2.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().w(px(3.)).h(px(13.)).bg(color))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(if current {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(color)
+                        .child(spec.title_zh),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .text_size(px(7.5))
+                        .text_color(c(theme::MUTED))
+                        .child(spec.title_en),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(9.))
+                .text_color(c(theme::SECONDARY))
+                .child(spec.description_zh),
+        )
+}
