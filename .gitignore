@@ -4,3 +4,8 @@
 .idea/
 .vscode/
 node_modules/
+
+# Vendor DLL loaded at runtime for GPU clock offset (not part of the repo)
+KaronOC.dll
+KaronOC32.dll
+vendor/*.dll

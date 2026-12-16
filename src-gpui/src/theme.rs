@@ -16,6 +16,7 @@ pub const ACCENT: u32 = 0x4CC2FF;
 pub const SUCCESS: u32 = 0x4ADE80;
 pub const WARN: u32 = 0xFFB454;
 pub const DANGER: u32 = 0xFF5252;
+pub const VIOLET: u32 = 0xA78BFA;
 
 pub fn c(hex: u32) -> Rgba {
     rgb(hex)

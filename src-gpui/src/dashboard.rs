@@ -6,7 +6,10 @@ use std::time::Duration;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::label::Label;
 use gpui_kit::*;
-use jlc_app::{AppSettings, Sampler, Snapshot};
+use jlc_app::{
+    AppSettings, CustomValues, GPU_CLOCK_DEFAULT, GPU_CLOCK_MAX, GPU_CLOCK_MIN, SPPT_MAX, SPPT_MIN,
+    Sampler, Snapshot, TEMP_WALL_MAX, TEMP_WALL_MIN, spl_range,
+};
 use jlc_core::{AcType, PowerSource, SystemMode};
 use jlc_view_logic::{self as vl, ModeId, ModeSpec};
 
@@ -47,16 +50,34 @@ impl Notice {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Overview,
+    Custom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CustomField {
+    TempWall,
+    Spl,
+    Sppt,
+    GpuClock,
+}
+
 pub struct Dashboard {
     sampler: Sampler,
     snapshot: Arc<Snapshot>,
     notice: Option<Notice>,
     notice_seq: u64,
+    page: Page,
+    settings: AppSettings,
+    draft: CustomValues,
 }
 
 impl Dashboard {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let settings = AppSettings::load();
+        let draft = settings.custom;
         let sampler = Sampler::start(settings.interval());
         let snapshot = sampler.latest();
 
@@ -86,6 +107,9 @@ impl Dashboard {
             snapshot,
             notice: None,
             notice_seq: 0,
+            page: Page::Overview,
+            settings,
+            draft,
         }
     }
 
@@ -108,11 +132,14 @@ impl Dashboard {
 
     fn switch_mode(&mut self, id: ModeId, cx: &mut Context<Self>) {
         let Some(mode) = system_mode_for(id) else {
-            self.set_notice(Notice::info("自定义模式调参将在 v0.3 版本接入。"), cx);
+            // Custom mode is entered from the tuning page; opening the card
+            // only navigates there so the user can review values first.
+            self.page = Page::Custom;
+            cx.notify();
             return;
         };
         let title = vl::mode_spec(id).title_zh;
-        if self.snapshot.vendor.mode == Some(mode) {
+        if !self.snapshot.is_custom_active() && self.snapshot.vendor.mode == Some(mode) {
             self.set_notice(Notice::info(format!("当前已经是{title}")), cx);
             return;
         }
@@ -126,11 +153,149 @@ impl Dashboard {
     }
 
     fn active_mode(&self) -> Option<ModeId> {
+        if self.snapshot.is_custom_active() {
+            return Some(ModeId::Custom);
+        }
         self.snapshot.vendor.mode.map(|mode| match mode {
             SystemMode::Performance => ModeId::Performance,
             SystemMode::Balance => ModeId::Balance,
             SystemMode::Quiet => ModeId::Quiet,
         })
+    }
+
+    // ------------------------------------------------------------------
+    // custom tuning
+    // ------------------------------------------------------------------
+
+    fn clamp_values(&self, mut values: CustomValues) -> CustomValues {
+        let (spl_min, spl_max) = spl_range(&self.snapshot.host.cpu_brand);
+        values.temp_wall = values.temp_wall.clamp(TEMP_WALL_MIN, TEMP_WALL_MAX);
+        values.spl = values.spl.clamp(spl_min, spl_max);
+        values.sppt = values.sppt.clamp(SPPT_MIN, SPPT_MAX);
+        values.gpu_core_clock = values.gpu_core_clock.clamp(GPU_CLOCK_MIN, GPU_CLOCK_MAX);
+        values
+    }
+
+    fn clamped_draft(&self) -> CustomValues {
+        self.clamp_values(self.draft)
+    }
+
+    fn default_values(&self) -> CustomValues {
+        let (spl_min, _) = spl_range(&self.snapshot.host.cpu_brand);
+        CustomValues {
+            temp_wall: 89,
+            spl: if spl_min >= 95 { 101 } else { 82 },
+            sppt: 105,
+            gpu_core_clock: GPU_CLOCK_DEFAULT,
+        }
+    }
+
+    fn store_draft(&mut self, values: CustomValues, cx: &mut Context<Self>) {
+        let values = self.clamp_values(values);
+        self.draft = values;
+        self.settings.custom = values;
+        let _ = self.settings.save();
+        cx.notify();
+    }
+
+    fn step_custom(&mut self, field: CustomField, delta: i32, cx: &mut Context<Self>) {
+        let current = self.clamped_draft();
+        let (spl_min, spl_max) = spl_range(&self.snapshot.host.cpu_brand);
+        let next = match field {
+            CustomField::TempWall => {
+                let mut next = current;
+                next.temp_wall = step_u8(current.temp_wall, delta, TEMP_WALL_MIN, TEMP_WALL_MAX);
+                next
+            }
+            CustomField::Spl => {
+                let mut next = current;
+                next.spl = step_u8(current.spl, delta, spl_min, spl_max);
+                next
+            }
+            CustomField::Sppt => {
+                let mut next = current;
+                next.sppt = step_u8(current.sppt, delta, SPPT_MIN, SPPT_MAX);
+                next
+            }
+            CustomField::GpuClock => {
+                let mut next = current;
+                next.gpu_core_clock =
+                    step_u16(current.gpu_core_clock, delta, GPU_CLOCK_MIN, GPU_CLOCK_MAX);
+                next
+            }
+        };
+        if next == self.clamped_draft() {
+            return;
+        }
+
+        if self.snapshot.is_custom_active() {
+            match self.sampler.update_custom(next) {
+                Ok(()) => {
+                    self.draft = next;
+                    self.settings.custom = next;
+                    let _ = self.settings.save();
+                    self.snapshot = self.sampler.latest();
+                    self.set_notice(Notice::success("已更新自定义参数"), cx);
+                }
+                Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
+            }
+        } else {
+            self.store_draft(next, cx);
+        }
+    }
+
+    fn apply_custom(&mut self, cx: &mut Context<Self>) {
+        let values = self.clamped_draft();
+        let active = self.snapshot.is_custom_active();
+        let result = if active {
+            self.sampler.update_custom(values)
+        } else {
+            self.sampler.enter_custom(values)
+        };
+        match result {
+            Ok(()) => {
+                self.draft = values;
+                self.settings.custom = values;
+                let _ = self.settings.save();
+                self.snapshot = self.sampler.latest();
+                let message = if active {
+                    "已应用自定义参数"
+                } else {
+                    "已进入自定义模式"
+                };
+                self.set_notice(Notice::success(message), cx);
+            }
+            Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
+        }
+    }
+
+    fn leave_custom(&mut self, cx: &mut Context<Self>) {
+        match self.sampler.leave_custom() {
+            Ok(()) => {
+                self.snapshot = self.sampler.latest();
+                self.set_notice(Notice::success("已退出自定义模式并恢复默认显卡时钟"), cx);
+            }
+            Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
+        }
+    }
+
+    fn reset_custom(&mut self, cx: &mut Context<Self>) {
+        let values = self.default_values();
+        if self.snapshot.is_custom_active() {
+            match self.sampler.update_custom(values) {
+                Ok(()) => {
+                    self.draft = values;
+                    self.settings.custom = values;
+                    let _ = self.settings.save();
+                    self.snapshot = self.sampler.latest();
+                    self.set_notice(Notice::success("已恢复默认自定义参数"), cx);
+                }
+                Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
+            }
+        } else {
+            self.store_draft(values, cx);
+            self.set_notice(Notice::info("已恢复默认参数（尚未应用）"), cx);
+        }
     }
 
     /// WMI returns `WBEM_E_ACCESS_DENIED` (0x80041003) when the vendor ACPI
@@ -262,7 +427,7 @@ impl Dashboard {
             )
     }
 
-    fn sidebar(&self) -> Div {
+    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
@@ -280,11 +445,23 @@ impl Dashboard {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(nav_item("概览", true, false))
-                    .child(nav_item("性能模式", false, true))
-                    .child(nav_item("风扇曲线", false, true))
-                    .child(nav_item("自定义调参", false, true))
-                    .child(nav_item("设置", false, true)),
+                    .child(self.nav_button(
+                        "概览",
+                        self.page == Page::Overview,
+                        false,
+                        Some(Page::Overview),
+                        cx,
+                    ))
+                    .child(self.nav_button("性能模式", false, true, None, cx))
+                    .child(self.nav_button("风扇曲线", false, true, None, cx))
+                    .child(self.nav_button(
+                        "自定义调参",
+                        self.page == Page::Custom,
+                        false,
+                        Some(Page::Custom),
+                        cx,
+                    ))
+                    .child(self.nav_button("设置", false, true, None, cx)),
             )
             .child(
                 div()
@@ -296,7 +473,7 @@ impl Dashboard {
                         div()
                             .text_size(px(9.))
                             .text_color(c(theme::MUTED))
-                            .child("v0.2.0 · 原生重写"),
+                            .child("v0.3.0 · 原生重写"),
                     )
                     .child(
                         div()
@@ -305,6 +482,67 @@ impl Dashboard {
                             .child("Rust + GPUI Kit"),
                     ),
             )
+    }
+
+    fn nav_button(
+        &self,
+        label: &'static str,
+        active: bool,
+        soon: bool,
+        target: Option<Page>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let base = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(34.))
+            .px(px(10.))
+            .rounded(px(2.))
+            .text_size(px(11.5))
+            .id(label);
+        let item = if active {
+            base.bg(c(theme::CARD))
+                .border_l(px(2.))
+                .border_color(c(theme::ACCENT))
+                .text_color(c(theme::TEXT))
+                .font_weight(FontWeight::MEDIUM)
+                .child(label)
+        } else {
+            let item = base
+                .text_color(if soon {
+                    c(theme::MUTED)
+                } else {
+                    c(theme::SECONDARY)
+                })
+                .child(label);
+            if soon {
+                item.child(
+                    div()
+                        .text_size(px(7.5))
+                        .text_color(c(theme::MUTED))
+                        .child("SOON"),
+                )
+            } else {
+                item
+            }
+        };
+        match target {
+            Some(page) if !active => item
+                .cursor_pointer()
+                .hover(|style| style.bg(c(theme::CARD)).text_color(c(theme::TEXT)))
+                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                    let mut changed = false;
+                    if this.page != page {
+                        this.page = page;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                })),
+            _ => item,
+        }
     }
 
     fn hero(&self) -> Div {
@@ -326,6 +564,10 @@ impl Dashboard {
         } else {
             format!("{} · {} {}", host.hostname, host.os_name, host.os_version)
         };
+        let title = match self.page {
+            Page::Overview => "系统概览",
+            Page::Custom => "自定义调参",
+        };
 
         div()
             .flex()
@@ -341,7 +583,7 @@ impl Dashboard {
                             .text_size(px(22.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(theme::TEXT))
-                            .child("系统概览"),
+                            .child(title),
                     )
                     .child(
                         div()
@@ -646,7 +888,7 @@ impl Dashboard {
                     .mt(px(12.))
                     .text_size(px(9.))
                     .text_color(c(theme::MUTED))
-                    .child("点击卡片切换固件模式；需要管理员权限并连接电源适配器（USB-C 供电时不支持）。"),
+                    .child("点击卡片切换固件模式，或进入自定义调参页；需要管理员权限并连接电源适配器（USB-C 供电时不支持）。"),
             )
     }
 
@@ -730,21 +972,367 @@ impl Dashboard {
                     .child(spec.description_zh),
             );
 
-        if spec.id == ModeId::Custom {
-            card.cursor_default().child(
+        let card = if spec.id == ModeId::Custom {
+            card.child(
                 div()
                     .text_size(px(8.))
                     .text_color(c(theme::MUTED))
-                    .child("自定义调参 v0.3 接入"),
+                    .child("进入调参页 →"),
             )
         } else {
-            let id = spec.id;
-            card.cursor_pointer()
-                .hover(move |style| style.border_color(color).bg(theme::mode_tint(spec.color)))
-                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                    this.switch_mode(id, cx);
+            card
+        };
+
+        let id = spec.id;
+        card.cursor_pointer()
+            .hover(move |style| style.border_color(color).bg(theme::mode_tint(spec.color)))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.switch_mode(id, cx);
+            }))
+    }
+
+    fn custom_card(&self, cx: &mut Context<Self>) -> Div {
+        let values = self.clamped_draft();
+        let active = self.snapshot.is_custom_active();
+        let (spl_min, spl_max) = spl_range(&self.snapshot.host.cpu_brand);
+        let (status_text, status_color) = if active {
+            ("自定义模式运行中", c(theme::SUCCESS))
+        } else {
+            ("尚未应用", c(theme::SECONDARY))
+        };
+
+        let status_badge = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(3.))
+            .bg(c(theme::CONTROL))
+            .border_1()
+            .border_color(c(theme::BORDER))
+            .rounded(px(2.))
+            .child(div().size(px(5.)).rounded_full().bg(status_color))
+            .child(
+                div()
+                    .text_size(px(8.5))
+                    .text_color(status_color)
+                    .child(status_text),
+            );
+
+        let apply_label = if active {
+            "应用更改"
+        } else {
+            "应用并进入自定义模式"
+        };
+        let apply_button = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(34.))
+            .px(px(16.))
+            .bg(c(theme::VIOLET))
+            .rounded(px(2.))
+            .cursor_pointer()
+            .hover(|style| style.bg(c(theme::VIOLET).opacity(0.82)))
+            .id("custom-apply")
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(theme::PAGE))
+                    .child(apply_label),
+            )
+            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.apply_custom(cx);
+            }));
+
+        let exit_child_color = if active {
+            c(theme::TEXT)
+        } else {
+            c(theme::MUTED)
+        };
+        let exit_base = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(34.))
+            .px(px(16.))
+            .bg(c(theme::CONTROL))
+            .border_1()
+            .border_color(c(theme::BORDER))
+            .rounded(px(2.))
+            .id("custom-leave")
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(exit_child_color)
+                    .child("退出自定义模式"),
+            );
+        let exit_button = if active {
+            exit_base
+                .cursor_pointer()
+                .hover(|style| style.border_color(c(theme::DANGER)))
+                .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                    this.leave_custom(cx);
                 }))
-        }
+        } else {
+            exit_base
+        };
+
+        let reset_button = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(34.))
+            .px(px(16.))
+            .bg(c(theme::CARD_ALT))
+            .border_1()
+            .border_color(c(theme::BORDER))
+            .rounded(px(2.))
+            .cursor_pointer()
+            .hover(|style| style.border_color(c(theme::VIOLET)))
+            .id("custom-reset")
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(theme::SECONDARY))
+                    .child("恢复默认"),
+            )
+            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.reset_custom(cx);
+            }));
+
+        theme::card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(card_header("自定义调参", "CUSTOM TUNING", c(theme::VIOLET)))
+                    .child(status_badge),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .text_size(px(9.5))
+                    .text_color(c(theme::MUTED))
+                    .child("调整 CPU 温度墙、长时 / 短时功耗墙与显卡核心时钟偏移；未处于自定义模式时点击“应用并进入自定义模式”。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .mt(px(16.))
+                    .child(self.custom_tile(
+                        CustomField::TempWall,
+                        "CPU 温度墙",
+                        "TEMP WALL",
+                        format!("{} ℃", values.temp_wall),
+                        u32::from(TEMP_WALL_MIN),
+                        u32::from(TEMP_WALL_MAX),
+                        u32::from(values.temp_wall),
+                        "℃",
+                        cx,
+                    ))
+                    .child(self.custom_tile(
+                        CustomField::Spl,
+                        "长时功耗墙 SPL",
+                        "LONG POWER LIMIT",
+                        format!("{} W", values.spl),
+                        u32::from(spl_min),
+                        u32::from(spl_max),
+                        u32::from(values.spl),
+                        "W",
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .mt(px(12.))
+                    .child(self.custom_tile(
+                        CustomField::Sppt,
+                        "短时功耗墙 SPPT",
+                        "SHORT POWER LIMIT",
+                        format!("{} W", values.sppt),
+                        u32::from(SPPT_MIN),
+                        u32::from(SPPT_MAX),
+                        u32::from(values.sppt),
+                        "W",
+                        cx,
+                    ))
+                    .child(self.custom_tile(
+                        CustomField::GpuClock,
+                        "显卡核心时钟偏移",
+                        "GPU CORE CLOCK",
+                        format!("{} MHz", values.gpu_core_clock),
+                        u32::from(GPU_CLOCK_MIN),
+                        u32::from(GPU_CLOCK_MAX),
+                        u32::from(values.gpu_core_clock),
+                        "MHz",
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .mt(px(16.))
+                    .child(apply_button)
+                    .child(exit_button)
+                    .child(reset_button),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn custom_tile(
+        &self,
+        field: CustomField,
+        label: &'static str,
+        kicker: &'static str,
+        value_text: String,
+        min: u32,
+        max: u32,
+        value: u32,
+        unit: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let fraction = if max > min {
+            value.saturating_sub(min) as f32 / (max - min) as f32
+        } else {
+            0.0
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1()
+            .p(px(16.))
+            .bg(c(theme::CARD_ALT))
+            .border_1()
+            .border_color(c(theme::BORDER))
+            .rounded(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(div().w(px(3.)).h(px(12.)).bg(c(theme::VIOLET)).mr(px(8.)))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(theme::TEXT))
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(7.5))
+                            .text_color(c(theme::MUTED))
+                            .child(kicker),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(theme::TEXT))
+                            .child(value_text),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(self.step_button(kicker, "−", field, -1, cx))
+                            .child(self.step_button(kicker, "+", field, 1, cx)),
+                    ),
+            )
+            .child(progress(fraction, c(theme::VIOLET)))
+            .child(
+                div()
+                    .text_size(px(9.))
+                    .text_color(c(theme::MUTED))
+                    .child(format!("范围 {min}–{max} {unit} · 步进 1")),
+            )
+    }
+
+    fn step_button(
+        &self,
+        kicker: &'static str,
+        glyph: &'static str,
+        field: CustomField,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(28.))
+            .bg(c(theme::CONTROL))
+            .border_1()
+            .border_color(c(theme::BORDER))
+            .rounded(px(2.))
+            .cursor_pointer()
+            .hover(|style| style.border_color(c(theme::VIOLET)).bg(c(theme::CARD)))
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(theme::TEXT))
+                    .child(glyph),
+            )
+            .id(SharedString::from(format!("step-{kicker}-{delta}")))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.step_custom(field, delta, cx);
+            }))
+    }
+
+    fn custom_info_card(&self) -> Div {
+        theme::card()
+            .child(card_header("调参说明", "TUNING NOTES", c(theme::VIOLET)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .mt(px(14.))
+                    .child(note_row(
+                        "温度墙",
+                        "44–100 ℃，限制 CPU 允许达到的最高温度。",
+                    ))
+                    .child(note_row(
+                        "功耗墙",
+                        "长时功耗 SPL 按 CPU 型号（R7 75–85 W / R9 95–105 W），短时功耗 SPPT 105–120 W。",
+                    ))
+                    .child(note_row(
+                        "显卡核心时钟",
+                        "0–200 MHz，100 为默认值；通过 KaronOC.dll 写入，需要把该 DLL 放在程序目录。",
+                    ))
+                    .child(note_row(
+                        "退出行为",
+                        "切换到其他模式或点击“退出自定义模式”会关闭自定义功耗并恢复默认显卡时钟。",
+                    ))
+                    .child(note_row(
+                        "前提条件",
+                        "需要管理员权限、连接交流电源，且不能是 USB-C 供电。",
+                    )),
+            )
     }
 
     fn fan_power_card(&self) -> Div {
@@ -832,17 +1420,22 @@ impl Render for Dashboard {
         if let Some(notice) = &self.notice {
             content = content.child(notice_banner(notice));
         }
-        let content = content
-            .child(self.metric_cards())
-            .child(
-                div()
-                    .flex()
-                    .gap(px(16.))
-                    .items_stretch()
-                    .child(self.device_card())
-                    .child(self.modes_card(cx)),
-            )
-            .child(self.fan_power_card());
+        let content = match self.page {
+            Page::Overview => content
+                .child(self.metric_cards())
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(16.))
+                        .items_stretch()
+                        .child(self.device_card())
+                        .child(self.modes_card(cx)),
+                )
+                .child(self.fan_power_card()),
+            Page::Custom => content
+                .child(self.custom_card(cx))
+                .child(self.custom_info_card()),
+        };
 
         div()
             .flex()
@@ -857,7 +1450,7 @@ impl Render for Dashboard {
                     .flex()
                     .flex_1()
                     .min_h(px(0.))
-                    .child(self.sidebar())
+                    .child(self.sidebar(cx))
                     .child(
                         div()
                             .id("main-scroll")
@@ -1023,41 +1616,34 @@ fn system_mode_for(id: ModeId) -> Option<SystemMode> {
     }
 }
 
-fn nav_item(label: &'static str, active: bool, soon: bool) -> Div {
-    let base = div()
+fn step_u8(value: u8, delta: i32, min: u8, max: u8) -> u8 {
+    (i32::from(value) + delta).clamp(i32::from(min), i32::from(max)) as u8
+}
+
+fn step_u16(value: u16, delta: i32, min: u16, max: u16) -> u16 {
+    (i32::from(value) + delta).clamp(i32::from(min), i32::from(max)) as u16
+}
+
+fn note_row(label: &'static str, text: &'static str) -> Div {
+    div()
         .flex()
-        .items_center()
-        .justify_between()
-        .h(px(34.))
-        .px(px(10.))
-        .rounded(px(2.))
-        .text_size(px(11.5));
-    if active {
-        base.bg(c(theme::CARD))
-            .border_l(px(2.))
-            .border_color(c(theme::ACCENT))
-            .text_color(c(theme::TEXT))
-            .font_weight(FontWeight::MEDIUM)
-            .child(label.to_string())
-    } else {
-        let item = base
-            .text_color(if soon {
-                c(theme::MUTED)
-            } else {
-                c(theme::SECONDARY)
-            })
-            .child(label.to_string());
-        if soon {
-            item.child(
-                div()
-                    .text_size(px(7.5))
-                    .text_color(c(theme::MUTED))
-                    .child("SOON"),
-            )
-        } else {
-            item
-        }
-    }
+        .items_start()
+        .gap(px(14.))
+        .child(
+            div()
+                .w(px(84.))
+                .flex_shrink_0()
+                .text_size(px(10.))
+                .text_color(c(theme::MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(10.5))
+                .text_color(c(theme::SECONDARY))
+                .child(text),
+        )
 }
 
 fn core_label(host: &jlc_core::HostInfo) -> String {

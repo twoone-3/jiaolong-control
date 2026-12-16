@@ -8,6 +8,7 @@ description = "Hardware/system telemetry and vendor ACPI-WMI access for JiaoLong
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+libloading.workspace = true
 sysinfo.workspace = true
 wmi.workspace = true
 windows.workspace = true

@@ -14,10 +14,52 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jlc_core::vendor::VendorError;
 use jlc_core::{
-    AcType, HostInfo, PowerSource, SystemMode, SystemSampler, Telemetry, VendorInfo, VendorWmi,
-    power,
+    AcType, GpuClock, HostInfo, PowerSource, SystemMode, SystemSampler, Telemetry, VendorInfo,
+    VendorWmi, power,
 };
 use serde::{Deserialize, Serialize};
+
+/// Safe defaults and ranges for the custom power profile (R7 7745HX target).
+pub const TEMP_WALL_MIN: u8 = 44;
+pub const TEMP_WALL_MAX: u8 = 100;
+pub const SPPT_MIN: u8 = 105;
+pub const SPPT_MAX: u8 = 120;
+pub const GPU_CLOCK_MIN: u16 = 0;
+pub const GPU_CLOCK_MAX: u16 = 200;
+pub const GPU_CLOCK_DEFAULT: u16 = 100;
+
+/// Raw values of the firmware custom-power profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomValues {
+    /// CPU temperature wall in °C (44–100).
+    pub temp_wall: u8,
+    /// Long-term package power limit SPL in watts (R7: 75–85, R9: 95–105).
+    pub spl: u8,
+    /// Short-term package power limit SPPT in watts (105–120).
+    pub sppt: u8,
+    /// GPU core clock offset in MHz (0–200, 100 = stock).
+    pub gpu_core_clock: u16,
+}
+
+impl Default for CustomValues {
+    fn default() -> Self {
+        Self {
+            temp_wall: 89,
+            spl: 82,
+            sppt: 105,
+            gpu_core_clock: GPU_CLOCK_DEFAULT,
+        }
+    }
+}
+
+/// SPL range depends on the Ryzen class: R7 models use 75–85 W, R9 95–105 W.
+pub fn spl_range(cpu_brand: &str) -> (u8, u8) {
+    if cpu_brand.contains(" 9 ") {
+        (95, 105)
+    } else {
+        (75, 85)
+    }
+}
 
 /// An immutable point-in-time view of everything the dashboard shows.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -36,6 +78,11 @@ impl Snapshot {
     pub fn is_vendor_available(&self) -> bool {
         self.vendor.available
     }
+
+    /// True while the firmware reports the custom power profile as active.
+    pub fn is_custom_active(&self) -> bool {
+        self.vendor.custom_mode == Some(true)
+    }
 }
 
 /// Errors returned by hardware control commands.
@@ -49,7 +96,11 @@ pub enum ControlError {
     PowerUnknown,
     #[error("当前为 USB-C 供电，暂不支持切换性能模式")]
     TypeCPower,
-    #[error("固件未接受模式切换：{0}")]
+    #[error("参数超出允许范围：{0}")]
+    InvalidParameter(String),
+    #[error("显卡核心时钟不可用：{0}")]
+    GpuClock(String),
+    #[error("固件未接受设置：{0}")]
     Rejected(String),
     #[error("固件响应超时，请重试")]
     Timeout,
@@ -78,6 +129,36 @@ fn validate_mode_change(
     Ok(())
 }
 
+/// Pure validation for the custom profile values.
+fn validate_custom_values(cpu_brand: &str, values: CustomValues) -> Result<(), ControlError> {
+    if !(TEMP_WALL_MIN..=TEMP_WALL_MAX).contains(&values.temp_wall) {
+        return Err(ControlError::InvalidParameter(format!(
+            "CPU 温度墙需在 {TEMP_WALL_MIN}–{TEMP_WALL_MAX} ℃ 之间（当前 {}）",
+            values.temp_wall
+        )));
+    }
+    let (spl_min, spl_max) = spl_range(cpu_brand);
+    if !(spl_min..=spl_max).contains(&values.spl) {
+        return Err(ControlError::InvalidParameter(format!(
+            "长时功耗墙 SPL 需在 {spl_min}–{spl_max} W 之间（当前 {}）",
+            values.spl
+        )));
+    }
+    if !(SPPT_MIN..=SPPT_MAX).contains(&values.sppt) {
+        return Err(ControlError::InvalidParameter(format!(
+            "短时功耗墙 SPPT 需在 {SPPT_MIN}–{SPPT_MAX} W 之间（当前 {}）",
+            values.sppt
+        )));
+    }
+    if !(GPU_CLOCK_MIN..=GPU_CLOCK_MAX).contains(&values.gpu_core_clock) {
+        return Err(ControlError::InvalidParameter(format!(
+            "显卡核心时钟偏移需在 {GPU_CLOCK_MIN}–{GPU_CLOCK_MAX} MHz 之间（当前 {}）",
+            values.gpu_core_clock
+        )));
+    }
+    Ok(())
+}
+
 fn map_vendor_error(err: VendorError) -> ControlError {
     let text = err.to_string();
     if text.contains("0x80041003") || text.to_ascii_lowercase().contains("access denied") {
@@ -87,17 +168,46 @@ fn map_vendor_error(err: VendorError) -> ControlError {
     }
 }
 
+fn require_gpu(
+    gpu_clock: &Option<GpuClock>,
+    values: CustomValues,
+) -> Result<Option<&GpuClock>, ControlError> {
+    match gpu_clock {
+        Some(gpu) => Ok(Some(gpu)),
+        // 100 is the stock value; without the DLL it is already in effect.
+        None if values.gpu_core_clock == GPU_CLOCK_DEFAULT => Ok(None),
+        None => Err(ControlError::GpuClock(
+            "未找到 KaronOC.dll，请将其放在程序目录后再调整显卡核心时钟".into(),
+        )),
+    }
+}
+
+fn apply_gpu_clock(gpu: Option<&GpuClock>, offset: u16) -> Result<(), ControlError> {
+    if let Some(gpu) = gpu {
+        gpu.apply_core_offset(offset)
+            .map_err(|err| ControlError::GpuClock(err.to_string()))?;
+    }
+    Ok(())
+}
+
 fn apply_system_mode(
     mode: SystemMode,
     vendor: &Option<VendorWmi>,
     vendor_info: &mut VendorInfo,
+    gpu_clock: &Option<GpuClock>,
 ) -> Result<(), ControlError> {
+    let connection = vendor.as_ref().ok_or(ControlError::VendorUnavailable)?;
+
+    // Switching away from custom mode restores the stock GPU clock first.
+    if vendor_info.custom_mode == Some(true) {
+        leave_custom_internal(vendor, vendor_info, gpu_clock)?;
+    }
+
     validate_mode_change(
         vendor_info.available,
         power::power_status().source,
         vendor_info.ac_type,
     )?;
-    let connection = vendor.as_ref().ok_or(ControlError::VendorUnavailable)?;
 
     connection.set_system_mode(mode).map_err(map_vendor_error)?;
 
@@ -105,6 +215,7 @@ fn apply_system_mode(
     // that the firmware actually reports.
     let info = connection.read_info();
     let actual = info.mode;
+    let custom = info.custom_mode;
     let available = info.available;
     *vendor_info = info;
     if !available {
@@ -116,12 +227,144 @@ fn apply_system_mode(
             actual.map(SystemMode::label).unwrap_or("未知")
         )));
     }
+    if custom == Some(true) {
+        return Err(ControlError::Rejected(
+            "固件仍报告自定义模式处于开启状态".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn enter_custom_internal(
+    values: CustomValues,
+    cpu_brand: &str,
+    vendor: &Option<VendorWmi>,
+    vendor_info: &mut VendorInfo,
+    gpu_clock: &Option<GpuClock>,
+) -> Result<(), ControlError> {
+    validate_mode_change(
+        vendor_info.available,
+        power::power_status().source,
+        vendor_info.ac_type,
+    )?;
+    validate_custom_values(cpu_brand, values)?;
+    let gpu = require_gpu(gpu_clock, values)?;
+    let connection = vendor.as_ref().ok_or(ControlError::VendorUnavailable)?;
+
+    // Apply the GPU clock before touching CPU power, so a missing/failed
+    // KaronOC call leaves the firmware profile untouched.
+    apply_gpu_clock(gpu, values.gpu_core_clock)?;
+
+    connection
+        .set_custom_state(true)
+        .map_err(map_vendor_error)?;
+    connection
+        .set_cpu_temp_wall(values.temp_wall)
+        .map_err(map_vendor_error)?;
+    connection.set_spl(values.spl).map_err(map_vendor_error)?;
+    connection.set_sppt(values.sppt).map_err(map_vendor_error)?;
+
+    let info = connection.read_info();
+    let active = info.custom_mode;
+    let available = info.available;
+    *vendor_info = info;
+    if !available {
+        return Err(ControlError::VendorUnavailable);
+    }
+    if active != Some(true) {
+        return Err(ControlError::Rejected("固件未报告自定义模式已开启".into()));
+    }
+    Ok(())
+}
+
+fn update_custom_internal(
+    values: CustomValues,
+    cpu_brand: &str,
+    vendor: &Option<VendorWmi>,
+    vendor_info: &mut VendorInfo,
+    gpu_clock: &Option<GpuClock>,
+) -> Result<(), ControlError> {
+    validate_mode_change(
+        vendor_info.available,
+        power::power_status().source,
+        vendor_info.ac_type,
+    )?;
+    validate_custom_values(cpu_brand, values)?;
+    let gpu = require_gpu(gpu_clock, values)?;
+    let connection = vendor.as_ref().ok_or(ControlError::VendorUnavailable)?;
+
+    apply_gpu_clock(gpu, values.gpu_core_clock)?;
+    connection
+        .set_cpu_temp_wall(values.temp_wall)
+        .map_err(map_vendor_error)?;
+    connection.set_spl(values.spl).map_err(map_vendor_error)?;
+    connection.set_sppt(values.sppt).map_err(map_vendor_error)?;
+
+    let info = connection.read_info();
+    let active = info.custom_mode;
+    let available = info.available;
+    *vendor_info = info;
+    if !available {
+        return Err(ControlError::VendorUnavailable);
+    }
+    if active != Some(true) {
+        return Err(ControlError::Rejected(
+            "自定义模式已结束，请重新应用".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn leave_custom_internal(
+    vendor: &Option<VendorWmi>,
+    vendor_info: &mut VendorInfo,
+    gpu_clock: &Option<GpuClock>,
+) -> Result<(), ControlError> {
+    let connection = vendor.as_ref().ok_or(ControlError::VendorUnavailable)?;
+    let mut first_error: Option<ControlError> = None;
+
+    if let Err(err) = connection.set_custom_state(false) {
+        first_error = Some(map_vendor_error(err));
+    }
+    if let Some(gpu) = gpu_clock
+        && let Err(err) = gpu.reset()
+        && first_error.is_none()
+    {
+        first_error = Some(ControlError::GpuClock(err.to_string()));
+    }
+
+    let info = connection.read_info();
+    let available = info.available;
+    let still_active = info.custom_mode == Some(true);
+    *vendor_info = info;
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    if !available {
+        return Err(ControlError::VendorUnavailable);
+    }
+    if still_active {
+        return Err(ControlError::Rejected(
+            "固件仍报告自定义模式处于开启状态".into(),
+        ));
+    }
     Ok(())
 }
 
 enum Command {
     SetSystemMode {
         mode: SystemMode,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
+    EnterCustom {
+        values: CustomValues,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
+    UpdateCustom {
+        values: CustomValues,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
+    LeaveCustom {
         reply: SyncSender<Result<(), ControlError>>,
     },
 }
@@ -165,19 +408,37 @@ impl Sampler {
             .unwrap_or_default()
     }
 
-    /// Switches the firmware performance mode. Blocks until the worker answers
-    /// (or a 5 second timeout expires) so callers get a definite result.
-    pub fn set_system_mode(&self, mode: SystemMode) -> Result<(), ControlError> {
+    fn send(
+        &self,
+        make: impl FnOnce(SyncSender<Result<(), ControlError>>) -> Command,
+    ) -> Result<(), ControlError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.commands
-            .send(Command::SetSystemMode {
-                mode,
-                reply: reply_tx,
-            })
+            .send(make(reply_tx))
             .map_err(|_| ControlError::WorkerGone)?;
         reply_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| ControlError::Timeout)?
+    }
+
+    /// Switches the firmware performance mode (leaves custom mode first).
+    pub fn set_system_mode(&self, mode: SystemMode) -> Result<(), ControlError> {
+        self.send(|reply| Command::SetSystemMode { mode, reply })
+    }
+
+    /// Applies the custom profile and enters custom mode.
+    pub fn enter_custom(&self, values: CustomValues) -> Result<(), ControlError> {
+        self.send(|reply| Command::EnterCustom { values, reply })
+    }
+
+    /// Updates the custom profile while custom mode is active.
+    pub fn update_custom(&self, values: CustomValues) -> Result<(), ControlError> {
+        self.send(|reply| Command::UpdateCustom { values, reply })
+    }
+
+    /// Closes custom mode and restores the stock GPU clock.
+    pub fn leave_custom(&self) -> Result<(), ControlError> {
+        self.send(|reply| Command::LeaveCustom { reply })
     }
 }
 
@@ -198,6 +459,7 @@ fn run_sampler(
 ) {
     let mut system = SystemSampler::new();
     let host = system.host().clone();
+    let cpu_brand = host.cpu_brand.clone();
 
     // The vendor ACPI-WMI connection is bound to this thread. If the firmware
     // interface is missing (other laptop models, non-admin session, ...) the
@@ -210,6 +472,8 @@ fn run_sampler(
             ..VendorInfo::default()
         },
     };
+    // Optional vendor DLL for the GPU core clock offset.
+    let gpu_clock = GpuClock::load().ok();
     let mut last_vendor_poll = Instant::now();
 
     while !stop.load(Ordering::Relaxed) {
@@ -218,8 +482,10 @@ fn run_sampler(
         while let Ok(command) = commands.try_recv() {
             handle_command(
                 command,
+                &cpu_brand,
                 &vendor,
                 &mut vendor_info,
+                &gpu_clock,
                 &latest,
                 &mut last_vendor_poll,
             );
@@ -254,8 +520,10 @@ fn run_sampler(
             match commands.recv_timeout(remaining.min(Duration::from_millis(100))) {
                 Ok(command) => handle_command(
                     command,
+                    &cpu_brand,
                     &vendor,
                     &mut vendor_info,
+                    &gpu_clock,
                     &latest,
                     &mut last_vendor_poll,
                 ),
@@ -270,21 +538,45 @@ fn run_sampler(
 
 fn handle_command(
     command: Command,
+    cpu_brand: &str,
     vendor: &Option<VendorWmi>,
     vendor_info: &mut VendorInfo,
+    gpu_clock: &Option<GpuClock>,
     latest: &Arc<RwLock<Arc<Snapshot>>>,
     last_vendor_poll: &mut Instant,
 ) {
     match command {
         Command::SetSystemMode { mode, reply } => {
-            let result = apply_system_mode(mode, vendor, vendor_info);
-            if result.is_ok() {
-                *last_vendor_poll = Instant::now();
-                publish_vendor(latest, vendor_info);
-            }
-            let _ = reply.send(result);
+            let result = apply_system_mode(mode, vendor, vendor_info, gpu_clock);
+            finish_command(result, vendor_info, latest, last_vendor_poll, reply);
+        }
+        Command::EnterCustom { values, reply } => {
+            let result = enter_custom_internal(values, cpu_brand, vendor, vendor_info, gpu_clock);
+            finish_command(result, vendor_info, latest, last_vendor_poll, reply);
+        }
+        Command::UpdateCustom { values, reply } => {
+            let result = update_custom_internal(values, cpu_brand, vendor, vendor_info, gpu_clock);
+            finish_command(result, vendor_info, latest, last_vendor_poll, reply);
+        }
+        Command::LeaveCustom { reply } => {
+            let result = leave_custom_internal(vendor, vendor_info, gpu_clock);
+            finish_command(result, vendor_info, latest, last_vendor_poll, reply);
         }
     }
+}
+
+fn finish_command(
+    result: Result<(), ControlError>,
+    vendor_info: &VendorInfo,
+    latest: &Arc<RwLock<Arc<Snapshot>>>,
+    last_vendor_poll: &mut Instant,
+    reply: SyncSender<Result<(), ControlError>>,
+) {
+    if result.is_ok() {
+        *last_vendor_poll = Instant::now();
+    }
+    publish_vendor(latest, vendor_info);
+    let _ = reply.send(result);
 }
 
 /// Replaces the vendor part of the newest snapshot so the UI reflects a write
@@ -310,12 +602,16 @@ fn unix_ms_now() -> u64 {
 pub struct AppSettings {
     /// Sampling interval in milliseconds (clamped when applied).
     pub refresh_interval_ms: u64,
+    /// Last edited custom profile values (applied when entering custom mode).
+    #[serde(default)]
+    pub custom: CustomValues,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             refresh_interval_ms: 1000,
+            custom: CustomValues::default(),
         }
     }
 }
@@ -367,6 +663,12 @@ mod tests {
         let path = dir.join("settings.json");
         let settings = AppSettings {
             refresh_interval_ms: 1500,
+            custom: CustomValues {
+                temp_wall: 90,
+                spl: 80,
+                sppt: 110,
+                gpu_core_clock: 120,
+            },
         };
         settings.save_to(&path).unwrap();
         assert_eq!(AppSettings::load_from(&path), Some(settings.clone()));
@@ -374,9 +676,16 @@ mod tests {
 
         let fast = AppSettings {
             refresh_interval_ms: 1,
+            custom: CustomValues::default(),
         };
         assert_eq!(fast.interval(), Duration::from_millis(250));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_settings_without_custom_field_still_load() {
+        let parsed: AppSettings = serde_json::from_str(r#"{"refresh_interval_ms": 1000}"#).unwrap();
+        assert_eq!(parsed.custom, CustomValues::default());
     }
 
     #[test]
@@ -402,6 +711,54 @@ mod tests {
             Ok(())
         );
         assert_eq!(validate_mode_change(true, PowerSource::Ac, None), Ok(()));
+    }
+
+    #[test]
+    fn custom_values_are_validated_against_cpu_class() {
+        let r7 = "AMD Ryzen 7 7745HX with Radeon Graphics";
+        let r9 = "AMD Ryzen 9 7945HX with Radeon Graphics";
+        assert_eq!(spl_range(r7), (75, 85));
+        assert_eq!(spl_range(r9), (95, 105));
+
+        let good = CustomValues {
+            temp_wall: 89,
+            spl: 82,
+            sppt: 105,
+            gpu_core_clock: 100,
+        };
+        assert_eq!(validate_custom_values(r7, good), Ok(()));
+
+        let mut bad = good;
+        bad.temp_wall = 43;
+        assert!(matches!(
+            validate_custom_values(r7, bad),
+            Err(ControlError::InvalidParameter(_))
+        ));
+
+        let mut bad = good;
+        bad.spl = 86;
+        assert!(matches!(
+            validate_custom_values(r7, bad),
+            Err(ControlError::InvalidParameter(_))
+        ));
+
+        let mut r9_values = good;
+        r9_values.spl = 99;
+        assert_eq!(validate_custom_values(r9, r9_values), Ok(()));
+
+        let mut bad = good;
+        bad.sppt = 121;
+        assert!(matches!(
+            validate_custom_values(r7, bad),
+            Err(ControlError::InvalidParameter(_))
+        ));
+
+        let mut bad = good;
+        bad.gpu_core_clock = 201;
+        assert!(matches!(
+            validate_custom_values(r7, bad),
+            Err(ControlError::InvalidParameter(_))
+        ));
     }
 
     #[test]

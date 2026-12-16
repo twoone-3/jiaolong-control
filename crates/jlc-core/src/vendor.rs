@@ -22,6 +22,16 @@ mod method {
     pub const SYSTEM_AC_TYPE: u8 = 19;
     pub const MAX_FAN_SPEED_SWITCH: u8 = 20;
     pub const MAX_FAN_SPEED: u8 = 21;
+    pub const CPU_POWER: u8 = 23;
+}
+
+/// Sub-commands of the `CPUPower` method (payload byte 4).
+mod cpu_power {
+    pub const CLOSE_CUSTOM: u8 = 0;
+    pub const OPEN_CUSTOM: u8 = 1;
+    pub const SET_SPL: u8 = 2;
+    pub const SET_SPPT: u8 = 3;
+    pub const SET_TEMP_WALL: u8 = 4;
 }
 
 /// Which physical DC jack / USB-C path is supplying power.
@@ -74,6 +84,9 @@ pub struct VendorInfo {
     pub cpu_fan_rpm: Option<u16>,
     pub gpu_fan_rpm: Option<u16>,
     pub ac_type: Option<AcType>,
+    /// Firmware custom-power state (`CPUPower` Get): `true` while the custom
+    /// temp-wall / SPL / SPPT profile is active.
+    pub custom_mode: Option<bool>,
     pub error: Option<String>,
 }
 
@@ -177,6 +190,18 @@ impl VendorWmi {
             Err(e) => errors.push(e.to_string()),
         }
 
+        match self.exchange(false, method::CPU_POWER, &[]) {
+            Ok(r) => {
+                info.custom_mode = match r[4] {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                };
+                info.available = true;
+            }
+            Err(e) => errors.push(e.to_string()),
+        }
+
         if !errors.is_empty() {
             errors.sort();
             errors.dedup();
@@ -200,6 +225,35 @@ impl VendorWmi {
     /// Enables or disables manual maximum-fan control.
     pub fn set_max_fan_switch(&self, enabled: bool) -> Result<(), VendorError> {
         self.exchange(true, method::MAX_FAN_SPEED_SWITCH, &[u8::from(enabled)])?;
+        Ok(())
+    }
+
+    /// Opens or closes the firmware custom-power profile (`CPUPower` state).
+    pub fn set_custom_state(&self, active: bool) -> Result<(), VendorError> {
+        let state = if active {
+            cpu_power::OPEN_CUSTOM
+        } else {
+            cpu_power::CLOSE_CUSTOM
+        };
+        self.exchange(true, method::CPU_POWER, &[state])?;
+        Ok(())
+    }
+
+    /// Writes the CPU temperature wall (44–100 °C).
+    pub fn set_cpu_temp_wall(&self, value: u8) -> Result<(), VendorError> {
+        self.exchange(true, method::CPU_POWER, &[cpu_power::SET_TEMP_WALL, value])?;
+        Ok(())
+    }
+
+    /// Writes the long-term package power limit (SPL, watts).
+    pub fn set_spl(&self, value: u8) -> Result<(), VendorError> {
+        self.exchange(true, method::CPU_POWER, &[cpu_power::SET_SPL, value])?;
+        Ok(())
+    }
+
+    /// Writes the short-term package power limit (SPPT, watts).
+    pub fn set_sppt(&self, value: u8) -> Result<(), VendorError> {
+        self.exchange(true, method::CPU_POWER, &[cpu_power::SET_SPPT, value])?;
         Ok(())
     }
 }

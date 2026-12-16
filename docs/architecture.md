@@ -49,37 +49,52 @@ GPUI 视图在 `Dashboard::new` 中启动一个 500ms 的轻量循环：只有 `
 
 响应包为 `OutData` 字节数组，数据从偏移 `4` 开始。
 
-v0.1 使用的只读方法：
+使用的方法：
 
-| 方法号 | 名称 | 解析 |
-|---|---|---|
-| 8 | `SystemPerMode` | `OutData[4]`：`0` 游戏 / `1` 狂飙 / `2` 办公 |
-| 13 | `CPUGPUFanSpeed` | 偏移 `4–5` 为 CPU RPM（小端 u16），偏移 `6–7` 为 GPU RPM；`0xFFFF` 表示无数据 |
-| 19 | `SystemAcType` | `OutData[4]`：`1` USB-C / `2` 圆口 |
-| 21 | `MaxFanSpeed` | `OutData[4]`：最高风扇档位（如 35） |
+| 方法号 | 名称 | 读写 | 解析 |
+|---|---|---|---|
+| 8 | `SystemPerMode` | Get / Set | `OutData[4]` / 负载 `[mode]`：`0` 游戏 / `1` 狂飙 / `2` 办公 |
+| 13 | `CPUGPUFanSpeed` | Get | 偏移 `4–5` 为 CPU RPM（小端 u16），偏移 `6–7` 为 GPU RPM；`0xFFFF` 表示无数据 |
+| 19 | `SystemAcType` | Get | `OutData[4]`：`1` USB-C / `2` 圆口 |
+| 21 | `MaxFanSpeed` | Get / Set | `OutData[4]`：最高风扇档位（如 35） |
+| 23 | `CPUPower` | Get / Set | Get：`OutData[4]` 自定义状态（`0` 关闭 / `1` 开启）；Set 负载 `[sub, value]`：`0`/`1` 关闭/开启自定义模式，`2` SPL，`3` SPPT，`4` 温度墙 |
 
-写入方法定义在 `jlc-core::vendor::VendorWmi`（`set_system_mode`、`set_max_fan_level`、`set_max_fan_switch`）。v0.2 只开放了 **`SystemPerMode`（方法 8）** 的切换；其余写入方法尚未被 UI 调用。
+v0.3 已开放：`SystemPerMode`（模式切换）与 `CPUPower`（自定义功耗配置）。`MaxFanSpeed` / `MaxFanSpeedSwitch` 的写入方法已在 `jlc-core::vendor::VendorWmi` 中定义，但 UI 尚未调用。
 
-## 控制命令通道（v0.2）
+### 自定义调参（v0.3）
+
+- 温度墙范围 44–100 ℃；SPL 按 CPU 型号：R7 75–85 W / R9 95–105 W；SPPT 105–120 W。
+- 进入自定义模式：`CPUPower` 写入 `1`（开启）→ 温度墙 `[4, v]` → SPL `[2, v]` → SPPT `[3, v]`；随后读回 `CPUPower` 状态确认 `custom_mode == Some(true)`。
+- 退出自定义模式：`CPUPower` 写入 `0`，并通过 `KaronOC.dll` 把显卡核心时钟恢复为 100。
+- 在自定义模式下切换其他固件模式时，worker 会先执行退出自定义（含 GPU 时钟复位），再进行模式切换和读回校验。
+- 参数值持久化在 `%APPDATA%\JiaoLongControl\settings.json` 的 `custom` 字段；旧版只有 `refresh_interval_ms` 的配置也能读取（serde 默认值）。
+
+### 显卡核心时钟（KaronOC.dll）
+
+- 通过 `libloading` 在运行时加载 `KaronOC.dll`，查找顺序：`KARONOC_DLL` 环境变量 → 可执行文件目录 → 当前目录。
+- 调用 `GetPstatesLevel0Settings` / `ChangePstatesLevel0Settings`，重试 3 次；`reset()` 把值写回 100。
+- DLL 不随仓库分发；缺失时 100 为无操作（不需要 DLL），修改为其他值会返回“未找到 KaronOC.dll”错误。
+
+## 控制命令通道（v0.2 / v0.3）
 
 `VendorWmi` 的 WMI 连接绑定在采样线程上，因此写操作也必须在同一线程执行：
 
 ```text
-GPUI 点击模式卡片
-   │ Sampler::set_system_mode(mode)   （同步等待，5 秒超时）
+GPUI 点击模式卡片 / 调参页按钮
+   │ Sampler::set_system_mode() / enter_custom() / update_custom() / leave_custom()
+   │   （同步等待，5 秒超时）
    ▼
-mpsc::Sender<Command::SetSystemMode> ──► 采样线程
-                                          ├─ validate_mode_change()
-                                          │    ├─ 厂商接口可用？
-                                          │    ├─ 当前为交流电源？
-                                          │    └─ 不是 USB-C 供电？
-                                          ├─ vendor.set_system_mode(mode)
-                                          ├─ vendor.read_info() 读回校验
-                                          └─ publish_vendor() 立即更新快照
+mpsc::Sender<Command> ──► 采样线程
+                            ├─ validate_mode_change()      // 管理员 / AC / 非 USB-C
+                            ├─ validate_custom_values()    // 范围 + CPU 型号 + GPU DLL
+                            ├─ vendor.set_system_mode() / CPUPower 写入
+                            ├─ KaronOC.apply_core_offset() / reset()
+                            ├─ vendor.read_info()          // 读回校验
+                            └─ publish_vendor()            // 立即更新快照
    ◄── Result<(), ControlError> ──────────┘
 ```
 
-纯规则函数 `validate_mode_change()` 有单元测试覆盖（不可用 / 电池 / 电源未知 / USB-C / 交流+圆口）。UI 在失败时显示提示条；成功后以读回快照中的固件模式为准。
+纯规则函数 `validate_mode_change()` 与 `validate_custom_values()` 有单元测试覆盖。UI 在失败时显示提示条；成功后以读回快照为准。非管理员点击调参页的「应用」会显示“厂商 ACPI-WMI 接口不可用”。
 
 ### 权限
 
@@ -89,14 +104,14 @@ mpsc::Sender<Command::SetSystemMode> ──► 采样线程
 
 ## 写入控制的安全要求
 
-v0.2 的模式切换已实现第 1、4 条；其余写入（风扇、功耗墙、显卡时钟）在接入前必须满足全部要求：
+v0.3 的模式切换、自定义功耗配置与退出复位已实现第 1–5 条中的主要路径；剩余待办是程序退出/注销时的自动复位与审计日志：
 
-1. **AC / Type-C 门控**（已用于模式切换）：非 AC 不切换性能模式；USB-C 供电时不切换狂飙/游戏/办公模式。
-2. **退出复位**：风扇上限、显卡核心时钟、自定义功耗墙在程序退出、用户注销/关机时必须恢复默认（参考原版 `ShutdownButton` 的复位序列）。
-3. **写前校验**：滑块范围与固件能力匹配（如 SPL 范围取决于 CPU：R7 75–85 W / R9 95–105 W）。
-4. **失败回滚**（已用于模式切换）：写入后读回真实模式；失败时 UI 不能假装成功。
-5. **不留下“半写入”状态**：自定义模式退出时同步恢复显卡核心时钟与风扇策略。
-6. **审计日志**：每次写入记录方法号、参数、结果（不记录隐私数据）。
+1. **AC / Type-C 门控**（已用于模式切换与自定义调参）：非 AC 不切换性能模式；USB-C 供电时不切换。
+2. **退出复位**（自定义模式已实现）：退出自定义模式或切换到其他模式时关闭 `CPUPower` 自定义状态并恢复显卡核心时钟 100；程序直接退出/注销时的自动复位仍待补充。
+3. **写前校验**（已实现）：范围与 CPU 功耗墙能力匹配（R7 75–85 W / R9 95–105 W）。
+4. **失败回滚**（已实现）：写入后读回真实模式/自定义状态；失败时 UI 不能假装成功。
+5. **不留下“半写入”状态**（已实现）：进入自定义前先确认 GPU DLL 可用并写入 GPU 时钟；退出时同步复位。
+6. **审计日志**：每次写入记录方法号、参数、结果（不记录隐私数据）——待补充。
 
 ## 与 Argus 的对照
 
@@ -107,6 +122,6 @@ v0.2 的模式切换已实现第 1、4 条；其余写入（风扇、功耗墙�
 | 分层 | `argus-core` / `argus-app` / `argus-view-logic` / `src-gpui` | `jlc-core` / `jlc-app` / `jlc-view-logic` / `src-gpui` |
 | 数据发布 | 采样线程 → `Arc<Snapshot>` | 相同 |
 | 提权 | 可选特权服务 + PawnIO | 当前直接要求管理员读取 ACPI-WMI；后续可评估独立特权 helper |
-| 写入硬件 | 基本只读（进程操作除外） | v0.2 已接入固件模式切换；其余写入按上面的安全清单推进 |
+| 写入硬件 | 基本只读（进程操作除外） | v0.3 已接入固件模式切换与自定义功耗/GPU 时钟；风扇写入待接入 |
 
 Argus 使用 AGPL-3.0 许可；本项目仅参考其公开文档中的架构描述，未复制其源代码。

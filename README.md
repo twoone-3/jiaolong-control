@@ -1,26 +1,42 @@
 # 蛟龙控制中心 · JiaoLong Control
 
-> 用 **Rust + GPUI Kit** 重写的蛟龙游戏控制中心（实验性项目）。  
-> 技术栈与分层思路参考了 [Ray-lea/Argus](https://github.com/Ray-lea/Argus)，但本项目是独立的 Rust 实现，不包含 Argus 或厂商原版的任何代码与二进制文件。
+> 面向 **机械革命 蛟龙 16 Pro** 的 Rust 原生控制中心（实验性项目）。  
+> 用 **Rust + GPUI Kit** 从零重写；技术栈与分层思路参考 [Ray-lea/Argus](https://github.com/Ray-lea/Argus)。界面按自己的设计发挥，不沿用原版/第三方控制台的布局。
 
 ![系统概览](docs/images/dashboard.png)
 
+![自定义调参](docs/images/custom-tuning.png)
+
+## 项目边界
+
+- **只针对机械革命 蛟龙 16 Pro**（本机：AMD Ryzen 7 7745HX / NVIDIA RTX 4060 Laptop GPU，主板识别 `Jiaolong Series MRID6`）。其他机型的传感器覆盖不在目标范围内。
+- 控制通道使用固件自带的 **ACPI-WMI**（`MICommonInterface`）以及显卡时钟用的 `KaronOC.dll`（运行时加载，不随仓库分发；放到 exe 同目录或设置 `KARONOC_DLL` 环境变量）。
+- 界面完全独立设计：纯黑扁平原生窗口、侧栏页面、自定义调参页；不需要兼容原版或第三方 UI。
+- 旧版 C#/WPF 控制台（第三方魔改版）只用于确认协议与行为，不再修改也不再依赖。
+
 ## 当前状态
 
-**v0.2.0 早期预览 · 模式切换已接入**。
+**v0.3.0 · 模式切换 + 自定义调参**。
 
 - 原生 Windows 窗口（Rust + GPUI Kit，自绘纯黑标题栏，无 WebView / .NET 运行时依赖）
 - 每 1 秒刷新系统遥测：CPU 使用率 / 频率、内存、主硬盘、供电与电池状态
 - 设备信息：处理器、显卡、操作系统、核心 / 线程数、主机名、运行时间
-- 通过厂商 **ACPI-WMI**（`MICommonInterface` / `MiInterface`）读取：固件当前模式、CPU / GPU 风扇转速、风扇上限档位、供电接口类型
+- 通过厂商 **ACPI-WMI** 读取：固件当前模式、CPU / GPU 风扇转速、风扇上限档位、供电接口类型、自定义功耗状态
 - **点击模式卡片切换固件性能模式**（狂飙 / 游戏 / 办公）：
-  - 仅交流电源下允许切换；USB-C 供电时拒绝切换（沿用原版控制中心规则）
-  - 写入后读回固件模式校验；失败会回滚 UI 并显示提示条
-  - 非管理员或接口不可用时给出明确错误提示，不会假装切换成功
-- 四个性能模式（狂飙 / 游戏 / 办公 / 自定义）的配色：红 `#FF5252`、橙 `#FF8A5B`、蓝 `#4CC2FF`、紫 `#A78BFA`
-- 没有管理员权限时自动降级为“仅系统遥测”，并在界面上给出明确提示
+  - 仅交流电源下允许切换；USB-C 供电时拒绝切换
+  - 写入后读回固件模式校验；失败时显示错误提示，不假装成功
+  - 在自定义模式下切换其他模式会先退出自定义并恢复默认显卡时钟
+- **自定义调参页**（侧栏「自定义调参」或点击自定义模式卡片进入）：
+  - CPU 温度墙：44–100 ℃
+  - 长时功耗墙 SPL：R7 75–85 W / R9 95–105 W
+  - 短时功耗墙 SPPT：105–120 W
+  - 显卡核心时钟偏移：0–200 MHz（100 为默认；通过 `KaronOC.dll` 写入）
+  - 参数步进调整并持久化到 `%APPDATA%\JiaoLongControl\settings.json`
+  - 「应用并进入自定义模式」/「应用更改」/「退出自定义模式」/「恢复默认」；退出时关闭自定义功耗并恢复默认显卡时钟
+- 四个性能模式配色：狂飙红 `#FF5252`、游戏橙 `#FF8A5B`、办公蓝 `#4CC2FF`、自定义紫 `#A78BFA`
+- 没有管理员权限时自动降级为“仅系统遥测”，并明确提示需要管理员权限
 
-**还没做**（见 [路线图](docs/roadmap.md)）：风扇上限/曲线写入、自定义调参、托盘常驻、开机自启、安装包与代码签名。v0.2 唯一会写入硬件的是 `SystemPerMode`（模式切换）。
+**还没做**（见 [路线图](docs/roadmap.md)）：风扇上限/曲线写入、托盘常驻、开机自启、安装包与代码签名。
 
 ## 技术栈
 
@@ -95,22 +111,24 @@ cargo build --release -p jiaolong-control
 
 厂商 ACPI-WMI 实例 `ACPI\PNP0C14\MIFS_0` 需要管理员权限；非管理员运行时 `MiInterface` 会返回 `0x80041003`（访问被拒绝）。此时界面显示“需要管理员权限”，但系统遥测仍然可用。请以管理员身份启动 `jiaolong-control.exe` 来读取固件模式与风扇状态。
 
-> 以管理员身份运行后，点击模式卡片即可切换固件性能模式（会校验 AC / USB-C 供电条件并读回固件状态）。风扇上限、功耗墙、显卡时钟等其余设置目前仍是只读。
+> 以管理员身份运行后，点击模式卡片即可切换固件性能模式；在「自定义调参」页点击「应用并进入自定义模式」会通过 `CPUPower` 写入温度墙 / SPL / SPPT，并通过 `KaronOC.dll` 写入显卡核心时钟偏移。所有写入都会校验供电条件与参数范围。
+
+### 显卡核心时钟与 KaronOC.dll
+
+`KaronOC.dll` 不随仓库提交。启用显卡时钟偏移前，请把它复制到可执行文件所在目录（例如 `target\debug\` 或 `target\release\`），或者设置环境变量 `KARONOC_DLL` 指向它。缺失该 DLL 时，CPU 调参与模式切换仍可使用，只有修改显卡时钟会提示缺少 DLL；默认值 100 不需要该 DLL。
 
 ## 已验证环境
 
-- 机型：Jiaolong Series MRID6（同方 / 机械革命模具）
+- 机型：机械革命 蛟龙 16 Pro（本机识别为 `Jiaolong Series MRID6`）
 - CPU：AMD Ryzen 7 7745HX with Radeon Graphics
 - GPU：NVIDIA GeForce RTX 4060 Laptop GPU
 - 系统：Windows 11 Pro 11 (26300)
-- 其他机型通常没有 `MICommonInterface`，此时自动降级为系统遥测。
 
-## 关于原版与合规
+## 与旧版的关系
 
-- 原版控制中心是闭源 .NET/WPF 应用。本项目是**从零编写的 Rust 实现**，没有复制原版的 C# 源码、BAML、图标或第三方 DLL。
-- 厂商接口信息（ACPI-WMI 方法号、字节布局）来自对设备接口的互操作观察，仅用于让本机硬件在开源软件中可读/可控。
-- 本项目不包含 `KaronOC.dll`、`NvAPIWrapper`、`WinRing0` 等驱动或厂商二进制；后续若接入显卡超频/风扇曲线，会优先使用厂商公开接口或有明确再分发许可的方案。
-- Argus 采用 AGPL-3.0，本项目**只参考其公开文档中的架构与工程思路**，没有复制其代码；GPUI Kit 与 GPUI 均为 Apache-2.0。
+- 旧版是第三方魔改的 C#/WPF 控制台，本项目是独立的 Rust 实现，只面向蛟龙 16 Pro。
+- 控制协议（ACPI-WMI 的方法号与字节布局）与原有行为一致，但界面、数据流和代码结构全部重写。
+- Argus 采用 AGPL-3.0；本项目参考其公开的架构与工程思路，UI 技术栈使用 Apache-2.0 的 GPUI Kit / GPUI。
 
 ## 参与贡献
 
@@ -124,4 +142,4 @@ cargo build --release -p jiaolong-control
 
 ### English summary
 
-**JiaoLong Control** is an experimental Rust rewrite of a gaming-laptop control center for Mechrevo JiaoLong laptops, built with **GPUI Kit** (the same native Rust UI stack used by Argus) and `windows-rs` / `wmi`. v0.2 adds **firmware performance-mode switching** (with AC / USB-C safety gates and read-back verification) on top of the read-only telemetry preview: system metrics, device info, power state and vendor ACPI-WMI status (firmware mode, fan RPM, fan limit, adapter type; admin required). Fan control, custom tuning, tray support and packaging are on the roadmap. Licensed under Apache-2.0.
+**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.3 adds a **custom tuning page** (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`) on top of firmware performance-mode switching with AC / USB-C safety gates and read-back verification. System telemetry, device info, power state and vendor ACPI-WMI status are refreshed live. Tray support, fan control and packaging are on the roadmap. Licensed under Apache-2.0.
