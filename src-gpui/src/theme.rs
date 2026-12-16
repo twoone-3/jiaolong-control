@@ -10,7 +10,6 @@ use gpui_kit::*;
 pub const PAGE: u32 = 0x13161C;
 pub const RAIL: u32 = 0x0F1218;
 pub const CARD: u32 = 0x1C212B;
-pub const CARD_ALT: u32 = 0x222935;
 pub const TEXT: u32 = 0xE9EFF8;
 pub const SECONDARY: u32 = 0x98A6BA;
 pub const MUTED: u32 = 0x64718A;
@@ -41,10 +40,6 @@ pub fn rail() -> Rgba {
 
 pub fn card_fill() -> Rgba {
     c(CARD).opacity(0.9)
-}
-
-pub fn card_alt() -> Rgba {
-    c(CARD_ALT)
 }
 
 /// 1px translucent light border used on cards (`rgba(255,255,255,0.08)`).
@@ -102,7 +97,7 @@ pub fn panel() -> Div {
     div()
         .flex()
         .flex_col()
-        .p(px(20.))
+        .p(px(22.))
         .bg(card_fill())
         .border_1()
         .border_color(border())

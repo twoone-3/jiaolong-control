@@ -374,33 +374,22 @@ impl Dashboard {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(22.))
+                                    .size(px(24.))
                                     .rounded(px(7.))
                                     .bg(theme::accent().opacity(0.14))
                                     .border_1()
                                     .border_color(theme::accent().opacity(0.4))
                                     .child(
                                         Icon::new(IconName::Zap)
-                                            .with_size(Size::Size(px(13.)))
+                                            .with_size(Size::Size(px(15.)))
                                             .text_color(theme::accent()),
                                     ),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        Label::new("蛟龙控制中心")
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(7.))
-                                            .text_color(theme::muted())
-                                            .child("JIAOLONG 16 PRO · CONTROL CENTER"),
-                                    ),
+                                Label::new("蛟龙控制中心")
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text()),
                             ),
                     )
                     .child(
@@ -423,7 +412,7 @@ impl Dashboard {
             .flex()
             .flex_col()
             .items_center()
-            .justify_between()
+            .justify_start()
             .w(px(64.))
             .h_full()
             .flex_shrink_0()
@@ -436,7 +425,7 @@ impl Dashboard {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(10.))
                     .child(self.rail_button(
                         "rail-overview",
                         IconName::LayoutDashboard,
@@ -474,12 +463,6 @@ impl Dashboard {
                         cx,
                     )),
             )
-            .child(
-                div()
-                    .text_size(px(7.5))
-                    .text_color(theme::muted())
-                    .child("v0.4"),
-            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -502,10 +485,10 @@ impl Dashboard {
             .ghost()
             .tooltip(label)
             .p(px(0.))
-            .size(px(40.))
+            .size(px(44.))
             .child(
                 Icon::new(icon)
-                    .with_size(Size::Size(px(19.)))
+                    .with_size(Size::Size(px(21.)))
                     .text_color(tint),
             );
         let inner = match (target, notice) {
@@ -528,7 +511,7 @@ impl Dashboard {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(40.))
+            .size(px(44.))
             .rounded(px(theme::radius_small()));
         if active {
             wrap.bg(theme::accent().opacity(0.14))
@@ -588,14 +571,14 @@ impl Dashboard {
                     .gap(px(3.))
                     .child(
                         div()
-                            .text_size(px(20.))
+                            .text_size(px(23.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(px(14.))
                             .text_color(theme::secondary())
                             .child(subtitle),
                     ),
@@ -604,15 +587,12 @@ impl Dashboard {
     }
 
     fn render_inner(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut content = div()
+        let content = div()
             .flex()
             .flex_col()
             .gap(px(14.))
             .p(px(20.))
             .child(self.page_header());
-        if let Some(notice) = &self.notice {
-            content = content.child(notice_banner(notice));
-        }
         match self.page {
             Page::Overview => content
                 .child(self.overview_row_one())
@@ -638,7 +618,7 @@ impl Dashboard {
             .items_stretch()
             .child(self.cpu_card().flex_1())
             .child(self.gpu_card().flex_1())
-            .child(self.fan_card().w(px(296.)).flex_shrink_0())
+            .child(self.fan_card().w(px(324.)).flex_shrink_0())
     }
 
     fn overview_row_two(&self, cx: &mut Context<Self>) -> Div {
@@ -647,8 +627,8 @@ impl Dashboard {
             .gap(px(14.))
             .items_stretch()
             .child(self.modes_card(cx).flex_1())
-            .child(self.memory_card().w(px(246.)).flex_shrink_0())
-            .child(self.storage_card().w(px(232.)).flex_shrink_0())
+            .child(self.memory_card().w(px(272.)).flex_shrink_0())
+            .child(self.storage_card().w(px(252.)).flex_shrink_0())
     }
 
     fn cpu_card(&self) -> Div {
@@ -693,7 +673,7 @@ impl Dashboard {
                             .min_w(px(0.))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(14.))
                                     .text_color(theme::secondary())
                                     .child(brand),
                             )
@@ -730,12 +710,12 @@ impl Dashboard {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(9.))
+                                            .text_size(px(13.5))
                                             .text_color(theme::muted())
                                             .child(core_label(host)),
                                     )
                                     .child(
-                                        div().text_size(px(9.)).text_color(theme::muted()).child(
+                                        div().text_size(px(13.5)).text_color(theme::muted()).child(
                                             if self.snapshot.is_vendor_available() {
                                                 "固件传感器"
                                             } else {
@@ -812,7 +792,7 @@ impl Dashboard {
                             .min_w(px(0.))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(14.))
                                     .text_color(theme::secondary())
                                     .child(name),
                             )
@@ -839,13 +819,13 @@ impl Dashboard {
                                     .justify_between()
                                     .child(
                                         div()
-                                            .text_size(px(9.))
+                                            .text_size(px(13.5))
                                             .text_color(theme::muted())
                                             .child("显存"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(9.))
+                                            .text_size(px(13.5))
                                             .text_color(theme::secondary())
                                             .child(vram_text),
                                     ),
@@ -892,7 +872,7 @@ impl Dashboard {
                             .flex_1()
                             .child(metric_row("GPU 风扇", gpu_fan))
                             .child(metric_row("上限", max_fan))
-                            .child(div().text_size(px(8.5)).text_color(theme::muted()).child(
+                            .child(div().text_size(px(13.)).text_color(theme::muted()).child(
                                 if v.available {
                                     "固件每 3 秒刷新"
                                 } else {
@@ -952,7 +932,7 @@ impl Dashboard {
             .child(
                 div()
                     .mt(px(12.))
-                    .text_size(px(9.))
+                    .text_size(px(13.5))
                     .text_color(theme::muted())
                     .child("点击切换固件模式；自定义模式进入调参页 · 需要管理员权限与电源适配器（USB-C 不支持切换）"),
             )
@@ -992,10 +972,10 @@ impl Dashboard {
         let tile = div()
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(14.))
             .flex_1()
-            .h(px(68.))
-            .px(px(14.))
+            .h(px(84.))
+            .px(px(16.))
             .bg(bg)
             .border_1()
             .border_color(border)
@@ -1006,12 +986,12 @@ impl Dashboard {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(34.))
-                    .rounded(px(9.))
+                    .size(px(38.))
+                    .rounded(px(10.))
                     .bg(icon_bg)
                     .child(
                         Icon::new(icon)
-                            .with_size(Size::Size(px(17.)))
+                            .with_size(Size::Size(px(20.)))
                             .text_color(icon_color),
                     ),
             )
@@ -1024,7 +1004,7 @@ impl Dashboard {
                     .min_w(px(0.))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(15.))
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -1035,7 +1015,7 @@ impl Dashboard {
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(px(13.))
                             .text_color(theme::muted())
                             .child(spec.description_zh),
                     ),
@@ -1076,7 +1056,7 @@ impl Dashboard {
                     .child(
                         div()
                             .font_family(theme::numeric_font())
-                            .text_size(px(30.))
+                            .text_size(px(36.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child(vl::format_percent(percent)),
@@ -1084,7 +1064,7 @@ impl Dashboard {
                     .child(
                         div()
                             .pb(px(4.))
-                            .text_size(px(9.5))
+                            .text_size(px(13.5))
                             .text_color(theme::secondary())
                             .child(format!("{} GB", vl::format_gb(t.memory_total_bytes))),
                     ),
@@ -1097,7 +1077,7 @@ impl Dashboard {
             .child(
                 div()
                     .mt(px(10.))
-                    .text_size(px(9.5))
+                    .text_size(px(13.5))
                     .text_color(theme::secondary())
                     .child(format!(
                         "已用 {} GB · 可用 {} GB",
@@ -1108,7 +1088,7 @@ impl Dashboard {
             .child(
                 div()
                     .mt(px(6.))
-                    .text_size(px(9.))
+                    .text_size(px(13.5))
                     .text_color(theme::muted())
                     .child(format!("交换 {}", vl::format_gb(t.swap_total_bytes))),
             )
@@ -1136,7 +1116,7 @@ impl Dashboard {
                     .child(
                         div()
                             .font_family(theme::numeric_font())
-                            .text_size(px(30.))
+                            .text_size(px(36.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
                             .child(match &disk {
@@ -1147,7 +1127,7 @@ impl Dashboard {
                     .child(
                         div()
                             .pb(px(4.))
-                            .text_size(px(9.5))
+                            .text_size(px(13.5))
                             .text_color(theme::secondary())
                             .child(match &disk {
                                 Some(d) => format!("可用 {} GB", vl::format_gb(d.available_bytes)),
@@ -1163,7 +1143,7 @@ impl Dashboard {
             .child(
                 div()
                     .mt(px(10.))
-                    .text_size(px(9.5))
+                    .text_size(px(13.5))
                     .text_color(theme::secondary())
                     .child(match &disk {
                         Some(d) => format!("总容量 {} GB", vl::format_gb(d.total_bytes)),
@@ -1173,7 +1153,7 @@ impl Dashboard {
             .child(
                 div()
                     .mt(px(6.))
-                    .text_size(px(9.))
+                    .text_size(px(13.5))
                     .text_color(theme::muted())
                     .child(match &disk {
                         Some(d) => format!("{} · {}", d.mount_point, d.file_system),
@@ -1329,8 +1309,8 @@ impl Dashboard {
             .justify_between()
             .gap(px(10.))
             .flex_1()
-            .min_h(px(196.))
-            .p(px(18.))
+            .min_h(px(250.))
+            .p(px(22.))
             .bg(theme::card_fill())
             .border_1()
             .border_color(theme::border())
@@ -1347,7 +1327,7 @@ impl Dashboard {
                     )
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(14.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
                             .child(label),
@@ -1355,7 +1335,7 @@ impl Dashboard {
                     .child(
                         div()
                             .ml_auto()
-                            .text_size(px(8.))
+                            .text_size(px(13.))
                             .text_color(theme::muted())
                             .child(kicker),
                     ),
@@ -1373,7 +1353,7 @@ impl Dashboard {
                             .child(
                                 div()
                                     .font_family(theme::numeric_font())
-                                    .text_size(px(30.))
+                                    .text_size(px(36.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
                                     .child(value_text),
@@ -1381,7 +1361,7 @@ impl Dashboard {
                             .child(
                                 div()
                                     .pb(px(5.))
-                                    .text_size(px(10.))
+                                    .text_size(px(14.))
                                     .text_color(theme::secondary())
                                     .child(unit),
                             ),
@@ -1403,13 +1383,13 @@ impl Dashboard {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(9.))
+                            .text_size(px(13.5))
                             .text_color(theme::muted())
                             .child(format!("范围 {min}–{max} {unit} · 步进 1")),
                     )
                     .child(
                         div()
-                            .text_size(px(8.5))
+                            .text_size(px(13.))
                             .text_color(theme::muted())
                             .child(step_hint(kicker)),
                     ),
@@ -1433,16 +1413,16 @@ impl Dashboard {
             .flex()
             .items_center()
             .justify_center()
-            .size(px(28.))
+            .size(px(32.))
             .bg(theme::white(0.04))
             .border_1()
             .border_color(theme::white(0.07))
-            .rounded(px(7.))
+            .rounded(px(8.))
             .cursor_pointer()
             .hover(|style| style.border_color(theme::accent().opacity(0.7)))
             .child(
                 Icon::new(icon)
-                    .with_size(Size::Size(px(12.)))
+                    .with_size(Size::Size(px(14.)))
                     .text_color(theme::secondary()),
             )
             .id(SharedString::from(format!("step-{kicker}-{kind}")))
@@ -1490,14 +1470,14 @@ impl Dashboard {
                                 .gap(px(2.))
                                 .child(
                                     div()
-                                        .text_size(px(8.5))
+                                        .text_size(px(13.))
                                         .text_color(theme::muted())
                                         .child("当前配置"),
                                 )
                                 .child(
                                     div()
                                         .font_family(theme::numeric_font())
-                                        .text_size(px(11.))
+                                        .text_size(px(14.))
                                         .text_color(theme::text())
                                         .child(summary),
                                 ),
@@ -1544,8 +1524,8 @@ impl Dashboard {
             .items_center()
             .justify_center()
             .gap(px(6.))
-            .h(px(38.))
-            .px(px(18.))
+            .h(px(42.))
+            .px(px(20.))
             .bg(theme::accent())
             .rounded(px(theme::radius_small()))
             .cursor_pointer()
@@ -1558,7 +1538,7 @@ impl Dashboard {
             )
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(14.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::on_accent())
                     .child(apply_label),
@@ -1572,8 +1552,8 @@ impl Dashboard {
             .items_center()
             .justify_center()
             .gap(px(6.))
-            .h(px(38.))
-            .px(px(16.))
+            .h(px(42.))
+            .px(px(18.))
             .bg(theme::white(0.04))
             .border_1()
             .border_color(theme::white(0.08))
@@ -1581,7 +1561,7 @@ impl Dashboard {
             .id("custom-leave")
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(14.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if active {
                         theme::text()
@@ -1615,7 +1595,7 @@ impl Dashboard {
             .id("custom-reset")
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(14.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::secondary())
                     .child("恢复默认"),
@@ -1626,7 +1606,7 @@ impl Dashboard {
 
         let control_card = theme::panel()
             .flex_1()
-            .min_h(px(214.))
+            .min_h(px(262.))
             .child(panel_header(
                 IconName::SlidersHorizontal,
                 "模式控制",
@@ -1642,7 +1622,7 @@ impl Dashboard {
                     .child(div().size(px(6.)).rounded_full().bg(status_color))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(14.))
                             .text_color(theme::secondary())
                             .child(status_text),
                     ),
@@ -1660,14 +1640,14 @@ impl Dashboard {
             .child(
                 div()
                     .mt(px(14.))
-                    .text_size(px(9.))
+                    .text_size(px(13.5))
                     .text_color(theme::muted())
                     .child("需要管理员权限、交流电源与非 USB-C 供电；参数会保存到本地配置。"),
             );
 
         let notes_card = theme::panel()
             .flex_1()
-            .min_h(px(214.))
+            .min_h(px(262.))
             .child(panel_header(
                 IconName::Info,
                 "调参说明",
@@ -1711,7 +1691,7 @@ impl Render for Dashboard {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = self.render_inner(cx);
 
-        div()
+        let root = div()
             .flex()
             .flex_col()
             .size_full()
@@ -1755,7 +1735,14 @@ impl Render for Dashboard {
                             .overflow_y_scroll()
                             .child(content),
                     ),
-            )
+            );
+
+        // Floating toast: overlays the page instead of pushing cards around.
+        if let Some(notice) = &self.notice {
+            root.child(notice_toast(notice))
+        } else {
+            root
+        }
     }
 }
 
@@ -1792,14 +1779,14 @@ fn panel_header(icon: IconName, title: &'static str, kicker: &'static str, color
         )
         .child(
             div()
-                .text_size(px(13.))
+                .text_size(px(15.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme::text())
                 .child(title),
         )
         .child(
             div()
-                .text_size(px(8.))
+                .text_size(px(13.))
                 .text_color(theme::muted())
                 .ml(px(2.))
                 .child(kicker),
@@ -1811,8 +1798,8 @@ fn chip_with_dot(label: String, dot: Rgba, text_color: Rgba) -> Div {
         .flex()
         .items_center()
         .gap(px(6.))
-        .h(px(26.))
-        .px(px(10.))
+        .h(px(28.))
+        .px(px(11.))
         .bg(theme::white(0.04))
         .border_1()
         .border_color(theme::white(0.07))
@@ -1820,7 +1807,7 @@ fn chip_with_dot(label: String, dot: Rgba, text_color: Rgba) -> Div {
         .child(div().size(px(5.)).rounded_full().bg(dot))
         .child(
             div()
-                .text_size(px(9.5))
+                .text_size(px(13.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text_color)
                 .child(label),
@@ -1844,13 +1831,13 @@ fn ring_gauge(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(116.))
+        .size(px(130.))
         .flex_shrink_0()
         .child(
             ProgressCircle::new(id)
                 .value(mapped)
                 .color(color)
-                .with_size(Size::Size(px(152.)))
+                .with_size(Size::Size(px(170.)))
                 .child(
                     div()
                         .flex()
@@ -1860,14 +1847,14 @@ fn ring_gauge(
                         .child(
                             div()
                                 .font_family(theme::numeric_font())
-                                .text_size(px(22.))
+                                .text_size(px(26.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(text_color)
                                 .child(big),
                         )
                         .child(
                             div()
-                                .text_size(px(8.))
+                                .text_size(px(13.))
                                 .text_color(theme::muted())
                                 .child(caption),
                         ),
@@ -1882,7 +1869,7 @@ fn metric_block(label: &'static str, value: String, unit: &'static str, color: R
         .gap(px(2.))
         .child(
             div()
-                .text_size(px(8.5))
+                .text_size(px(13.))
                 .text_color(theme::muted())
                 .child(label),
         )
@@ -1894,7 +1881,7 @@ fn metric_block(label: &'static str, value: String, unit: &'static str, color: R
                 .child(
                     div()
                         .font_family(theme::numeric_font())
-                        .text_size(px(16.))
+                        .text_size(px(18.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color)
                         .child(value),
@@ -1902,7 +1889,7 @@ fn metric_block(label: &'static str, value: String, unit: &'static str, color: R
                 .child(
                     div()
                         .pb(px(2.))
-                        .text_size(px(8.5))
+                        .text_size(px(13.))
                         .text_color(theme::muted())
                         .child(unit),
                 ),
@@ -1917,14 +1904,14 @@ fn metric_row(label: &'static str, value: String) -> Div {
         .gap(px(8.))
         .child(
             div()
-                .text_size(px(9.5))
+                .text_size(px(13.5))
                 .text_color(theme::muted())
                 .child(label),
         )
         .child(
             div()
                 .font_family(theme::numeric_font())
-                .text_size(px(12.5))
+                .text_size(px(15.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::text())
                 .child(value),
@@ -1954,13 +1941,13 @@ fn device_item(label: &'static str, value: String) -> Div {
         .gap(px(2.))
         .child(
             div()
-                .text_size(px(8.5))
+                .text_size(px(13.))
                 .text_color(theme::muted())
                 .child(label),
         )
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(14.))
                 .text_color(theme::text())
                 .child(value),
         )
@@ -1969,30 +1956,35 @@ fn device_item(label: &'static str, value: String) -> Div {
 fn v_divider() -> Div {
     div()
         .w(px(1.))
-        .h(px(26.))
+        .h(px(30.))
         .bg(theme::white(0.06))
         .flex_shrink_0()
 }
 
-fn notice_banner(notice: &Notice) -> Div {
+fn notice_toast(notice: &Notice) -> Div {
     let color = match notice.kind {
         NoticeKind::Info | NoticeKind::Success => theme::accent(),
         NoticeKind::Error => theme::amber(),
     };
     div()
+        .absolute()
+        .top(px(48.))
+        .right(px(20.))
         .flex()
         .items_center()
-        .gap(px(8.))
-        .px(px(12.))
-        .py(px(9.))
-        .bg(theme::card_alt())
+        .gap(px(10.))
+        .min_w(px(240.))
+        .max_w(px(540.))
+        .px(px(16.))
+        .py(px(12.))
+        .bg(rgb(0x232B38))
         .border_1()
-        .border_color(color.opacity(0.35))
-        .rounded(px(theme::radius_small()))
-        .child(div().size(px(6.)).rounded_full().bg(color))
+        .border_color(color.opacity(0.5))
+        .rounded(px(theme::radius()))
+        .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(color))
         .child(
             div()
-                .text_size(px(10.5))
+                .text_size(px(14.5))
                 .text_color(theme::text())
                 .child(notice.text.clone()),
         )
@@ -2007,14 +1999,14 @@ fn note_row(label: &'static str, text: &'static str) -> Div {
             div()
                 .w(px(66.))
                 .flex_shrink_0()
-                .text_size(px(9.5))
+                .text_size(px(13.5))
                 .text_color(theme::muted())
                 .child(label),
         )
         .child(
             div()
                 .flex_1()
-                .text_size(px(10.))
+                .text_size(px(14.))
                 .text_color(theme::secondary())
                 .child(text),
         )

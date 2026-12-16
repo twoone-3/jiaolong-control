@@ -18,7 +18,7 @@
 
 ### 界面主题（v0.4）
 
-`src-gpui/src/theme.rs` 定义 Fluent Design 2.0 风格的深石板灰蓝调色板：主背景 `#13161C`、卡片 `#1C212B`（90% 不透明，透出底层极淡的环境光斑）、1px `rgba(255,255,255,0.08)` 描边、12px 圆角。强调色只有电光青 `#00E5FF` 与琥珀橙 `#FF9100`；琥珀橙仅用于狂暴模式与高温警示（CPU ≥ 90 ℃、GPU ≥ 85 ℃、错误提示）。硬件数字使用 `Bahnschrift`（无衬线等宽感数字），环形仪表来自 GPUI Kit 的 `ProgressCircle`，线性进度条为 3px 细条。
+`src-gpui/src/theme.rs` 定义 Fluent Design 2.0 风格的深石板灰蓝调色板：主背景 `#13161C`、卡片 `#1C212B`（90% 不透明，透出底层极淡的环境光斑）、1px `rgba(255,255,255,0.08)` 描边、12px 圆角。强调色只有电光青 `#00E5FF` 与琥珀橙 `#FF9100`；琥珀橙仅用于狂暴模式与高温警示（CPU ≥ 90 ℃、GPU ≥ 85 ℃、错误提示）。硬件数字使用 `Bahnschrift`（无衬线等宽感数字），环形仪表来自 GPUI Kit 的 `ProgressCircle`，线性进度条为 3px 细条。界面最小可见文字为 13px，正文 13.5–14.5px，标题 15–23px。操作反馈通过 `notice_toast` 以绝对定位浮层显示在右上角，不参与布局流。
 
 `jlc-core` 不依赖任何 UI 或 `jlc-app`；`jlc-view-logic` 不依赖 OS 接口与 GPUI。改动界面不会碰到硬件代码，反之亦然。
 

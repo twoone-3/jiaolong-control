@@ -19,10 +19,10 @@ fn main() {
 
     let mut options = TitleBar::window_options();
     options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
-        point(px(140.), px(90.)),
-        size(px(1320.), px(780.)),
+        point(px(120.), px(70.)),
+        size(px(1400.), px(880.)),
     )));
-    options.window_min_size = Some(size(px(1120.), px(720.)));
+    options.window_min_size = Some(size(px(1200.), px(760.)));
     options.titlebar = Some(TitlebarOptions {
         title: Some("JiaoLong Control".into()),
         appears_transparent: true,
