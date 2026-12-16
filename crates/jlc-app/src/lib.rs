@@ -676,7 +676,7 @@ mod tests {
 
         let fast = AppSettings {
             refresh_interval_ms: 1,
-            custom: CustomValues::default(),
+            ..AppSettings::default()
         };
         assert_eq!(fast.interval(), Duration::from_millis(250));
         let _ = std::fs::remove_file(&path);

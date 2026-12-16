@@ -11,29 +11,38 @@
 
 - **只针对机械革命 蛟龙 16 Pro**（本机：AMD Ryzen 7 7745HX / NVIDIA RTX 4060 Laptop GPU，主板识别 `Jiaolong Series MRID6`）。其他机型的传感器覆盖不在目标范围内。
 - 控制通道使用固件自带的 **ACPI-WMI**（`MICommonInterface`）以及显卡时钟用的 `KaronOC.dll`（运行时加载，不随仓库分发；放到 exe 同目录或设置 `KARONOC_DLL` 环境变量）。
-- 界面完全独立设计：纯黑扁平原生窗口、侧栏页面、自定义调参页；不需要兼容原版或第三方 UI。
+- 界面完全独立设计：**Fluent Design 2.0 风格**的深石板灰蓝界面（亚克力质感卡片）+ 极窄图标导航栏 + Bento Grid 模块化卡片；不需要兼容原版或第三方 UI。
 - 旧版 C#/WPF 控制台（第三方魔改版）只用于确认协议与行为，不再修改也不再依赖。
 
 ## 当前状态
 
-**v0.3.0 · 模式切换 + 自定义调参**。
+**v0.4.0 · Fluent 2.0 Bento UI 重写**。
 
-- 原生 Windows 窗口（Rust + GPUI Kit，自绘纯黑标题栏，无 WebView / .NET 运行时依赖）
+### 界面设计
+
+- 主背景 `#13161C`，卡片 `#1C212B` + 1px 半透明微光描边 `rgba(255,255,255,0.08)` + 12px 圆角
+- 全局强调色只有两种：**电光青 `#00E5FF`** 与 **琥珀橙 `#FF9100`**（仅用于狂暴模式与高温警示）
+- 左侧 64px 极窄图标导航栏（概览 / 自定义调参 / 风扇 / 设置，带悬浮提示）
+- 右侧 Bento Grid：CPU / GPU / 风扇环形仪表卡片 + 性能模式 / 内存 / 存储模块 + 设备信息条
+- 硬件读数使用无衬线等宽数字字体（Bahnschrift）、极细 3px 线性进度条与环形仪表盘；克制、通透，无斜切角与厚重渐变
+
+### 功能
+
+- 原生 Windows 窗口（Rust + GPUI Kit，自绘标题栏，无 WebView / .NET 运行时依赖）
 - 每 1 秒刷新系统遥测：CPU 使用率 / 频率、内存、主硬盘、供电与电池状态
-- 设备信息：处理器、显卡、操作系统、核心 / 线程数、主机名、运行时间
-- 通过厂商 **ACPI-WMI** 读取：固件当前模式、CPU / GPU 风扇转速、风扇上限档位、供电接口类型、自定义功耗状态
+- **NVIDIA GPU 实时遥测（NVML）**：GPU 使用率、温度、功耗、核心频率、显存占用（无需管理员权限）
+- 通过厂商 **ACPI-WMI** 读取：固件当前模式、CPU 温度计（方法 22）、CPU / GPU 风扇转速、风扇上限档位、供电接口类型、自定义功耗状态
 - **点击模式卡片切换固件性能模式**（狂飙 / 游戏 / 办公）：
   - 仅交流电源下允许切换；USB-C 供电时拒绝切换
-  - 写入后读回固件模式校验；失败时显示错误提示，不假装成功
+  - 写入后读回固件模式校验；失败时显示提示条，不假装成功
   - 在自定义模式下切换其他模式会先退出自定义并恢复默认显卡时钟
-- **自定义调参页**（侧栏「自定义调参」或点击自定义模式卡片进入）：
+- **自定义调参页**（图标导航栏「自定义调参」或点击自定义模式卡片进入）：
   - CPU 温度墙：44–100 ℃
   - 长时功耗墙 SPL：R7 75–85 W / R9 95–105 W
   - 短时功耗墙 SPPT：105–120 W
   - 显卡核心时钟偏移：0–200 MHz（100 为默认；通过 `KaronOC.dll` 写入）
-  - 参数步进调整并持久化到 `%APPDATA%\JiaoLongControl\settings.json`
+  - 步进按钮调整并持久化到 `%APPDATA%\JiaoLongControl\settings.json`
   - 「应用并进入自定义模式」/「应用更改」/「退出自定义模式」/「恢复默认」；退出时关闭自定义功耗并恢复默认显卡时钟
-- 四个性能模式配色：狂飙红 `#FF5252`、游戏橙 `#FF8A5B`、办公蓝 `#4CC2FF`、自定义紫 `#A78BFA`
 - 没有管理员权限时自动降级为“仅系统遥测”，并明确提示需要管理员权限
 
 **还没做**（见 [路线图](docs/roadmap.md)）：风扇上限/曲线写入、托盘常驻、开机自启、安装包与代码签名。
@@ -45,7 +54,7 @@
 | 语言 | Rust 1.100+（edition 2024） |
 | UI | [GPUI Kit](https://gpui-kit.com/) 1.0（基于 Zed 的 GPUI，Apache-2.0） |
 | Windows 接口 | `windows`（Win32 电源 API）、`wmi`（ACPI-WMI 协议） |
-| 系统遥测 | `sysinfo` |
+| 系统遥测 | `sysinfo`、`nvml-wrapper`（NVIDIA GPU 遥测） |
 | 序列化 / 错误 | `serde` / `serde_json` / `thiserror` |
 | 日志 | `tracing` / `tracing-subscriber` |
 
@@ -71,8 +80,9 @@ jiaolong-control/
 
 ```text
 采样线程 (jlc-app::Sampler)
-  ├─ sysinfo  ──────────────► Telemetry
+  ├─ sysinfo ───────────────► CPU / 内存 / 磁盘 Telemetry
   ├─ Win32 电源 API ────────► PowerStatus
+  ├─ nvml-wrapper ──────────► NVIDIA GPU 使用率 / 温度 / 功耗 / 显存 / 时钟
   ├─ Win32_VideoController ─► GPU 名称（启动时一次）
   └─ ACPI-WMI MiInterface ──► VendorInfo（每 3 秒）
                  │
@@ -142,4 +152,4 @@ cargo build --release -p jiaolong-control
 
 ### English summary
 
-**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.3 adds a **custom tuning page** (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`) on top of firmware performance-mode switching with AC / USB-C safety gates and read-back verification. System telemetry, device info, power state and vendor ACPI-WMI status are refreshed live. Tray support, fan control and packaging are on the roadmap. Licensed under Apache-2.0.
+**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.4 introduces a **Fluent Design 2.0 inspired slate + acrylic Bento UI** (icon rail + modular cards, ring gauges, tabular numerals, electric cyan `#00E5FF` with amber `#FF9100` reserved for the performance mode and high-temperature warnings) and adds NVIDIA GPU telemetry via NVML on top of firmware performance-mode switching and the custom tuning page (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`). Tray support, fan control and packaging are on the roadmap. Licensed under Apache-2.0.

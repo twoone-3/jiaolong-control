@@ -12,5 +12,5 @@ pub mod vendor;
 pub use gpu::{GpuClock, GpuClockError};
 pub use mode::SystemMode;
 pub use power::{PowerSource, PowerStatus};
-pub use telemetry::{DiskInfo, HostInfo, SystemSampler, Telemetry};
+pub use telemetry::{DiskInfo, GpuStats, HostInfo, SystemSampler, Telemetry};
 pub use vendor::{AcType, VendorInfo, VendorWmi};

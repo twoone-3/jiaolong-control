@@ -20,7 +20,7 @@ fn main() {
     let mut options = TitleBar::window_options();
     options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
         point(px(140.), px(90.)),
-        size(px(1320.), px(860.)),
+        size(px(1320.), px(780.)),
     )));
     options.window_min_size = Some(size(px(1120.), px(720.)));
     options.titlebar = Some(TitlebarOptions {
@@ -30,10 +30,9 @@ fn main() {
     });
 
     application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            // GPUI Kit starts in Light mode; the shell is a pure-black theme.
             Theme::change(ThemeMode::Dark, None, cx);
 
             open_window(options, cx, |_window, cx| cx.new(dashboard::Dashboard::new))

@@ -11,10 +11,14 @@
 
 | 目录 | 职责 | 依赖 |
 |---|---|---|
-| `crates/jlc-core` | 领域模型（模式、供电、遥测）、Win32 电源 API、WMI 查询、厂商 ACPI-WMI 协议 | `sysinfo`、`wmi`、`windows` |
+| `crates/jlc-core` | 领域模型（模式、供电、遥测）、Win32 电源 API、WMI 查询、厂商 ACPI-WMI 协议、NVML GPU 遥测 | `sysinfo`、`wmi`、`nvml-wrapper`、`windows` |
 | `crates/jlc-view-logic` | 模式配色与文案、单位换算/格式化等纯展示规则 | 无（可在任意平台单测） |
 | `crates/jlc-app` | 采样线程、不可变 `Snapshot`、设置持久化 | `jlc-core`、`serde` |
-| `src-gpui` | GPUI Kit 桌面外壳：标题栏、侧栏、概览卡片、刷新订阅 | `gpui-kit`、`jlc-app`、`jlc-view-logic` |
+| `src-gpui` | GPUI Kit 桌面外壳：Fluent 2.0 主题、图标导航栏、Bento 卡片、环形仪表、刷新订阅 | `gpui-kit`、`jlc-app`、`jlc-view-logic` |
+
+### 界面主题（v0.4）
+
+`src-gpui/src/theme.rs` 定义 Fluent Design 2.0 风格的深石板灰蓝调色板：主背景 `#13161C`、卡片 `#1C212B`（90% 不透明，透出底层极淡的环境光斑）、1px `rgba(255,255,255,0.08)` 描边、12px 圆角。强调色只有电光青 `#00E5FF` 与琥珀橙 `#FF9100`；琥珀橙仅用于狂暴模式与高温警示（CPU ≥ 90 ℃、GPU ≥ 85 ℃、错误提示）。硬件数字使用 `Bahnschrift`（无衬线等宽感数字），环形仪表来自 GPUI Kit 的 `ProgressCircle`，线性进度条为 3px 细条。
 
 `jlc-core` 不依赖任何 UI 或 `jlc-app`；`jlc-view-logic` 不依赖 OS 接口与 GPUI。改动界面不会碰到硬件代码，反之亦然。
 
@@ -24,11 +28,12 @@
 
 - `sysinfo::System` / `sysinfo::Disks`
 - `wmi::WMIConnection`（COM 连接绑定到创建它的线程）
+- `nvml_wrapper::Nvml`（NVIDIA 驱动提供的 NVML，无需管理员权限）
 
 每个采样周期：
 
-1. `SystemSampler::sample()` 刷新 CPU、内存、磁盘，并读取 Win32 电源状态。
-2. 每 3 秒调用一次 `VendorWmi::read_info()` 读取固件状态。
+1. `SystemSampler::sample()` 刷新 CPU、内存、磁盘，读取 Win32 电源状态，并通过 NVML 读取 GPU 使用率、温度、功耗、显存、核心时钟（没有 NVIDIA 显卡或驱动时字段为空）。
+2. 每 3 秒调用一次 `VendorWmi::read_info()` 读取固件状态（含 CPU 温度计方法 22）。
 3. 组装不可变 `Arc<Snapshot>`，写入 `RwLock<Arc<Snapshot>>`。
 
 GPUI 视图在 `Dashboard::new` 中启动一个 500ms 的轻量循环：只有 `sampled_at_unix_ms` 变化时才更新本地 `Arc<Snapshot>` 并 `cx.notify()`，不阻塞 UI 线程。
@@ -57,9 +62,10 @@ GPUI 视图在 `Dashboard::new` 中启动一个 500ms 的轻量循环：只有 `
 | 13 | `CPUGPUFanSpeed` | Get | 偏移 `4–5` 为 CPU RPM（小端 u16），偏移 `6–7` 为 GPU RPM；`0xFFFF` 表示无数据 |
 | 19 | `SystemAcType` | Get | `OutData[4]`：`1` USB-C / `2` 圆口 |
 | 21 | `MaxFanSpeed` | Get / Set | `OutData[4]`：最高风扇档位（如 35） |
+| 22 | `CPUThermometer` | Get | `OutData[4]`：CPU 温度（℃），超出 1–125 视为无效 |
 | 23 | `CPUPower` | Get / Set | Get：`OutData[4]` 自定义状态（`0` 关闭 / `1` 开启）；Set 负载 `[sub, value]`：`0`/`1` 关闭/开启自定义模式，`2` SPL，`3` SPPT，`4` 温度墙 |
 
-v0.3 已开放：`SystemPerMode`（模式切换）与 `CPUPower`（自定义功耗配置）。`MaxFanSpeed` / `MaxFanSpeedSwitch` 的写入方法已在 `jlc-core::vendor::VendorWmi` 中定义，但 UI 尚未调用。
+v0.3 / v0.4 已开放：`SystemPerMode`（模式切换）、`CPUPower`（自定义功耗配置）与 `CPUThermometer`（只读温度）。`MaxFanSpeed` / `MaxFanSpeedSwitch` 的写入方法已在 `jlc-core::vendor::VendorWmi` 中定义，但 UI 尚未调用。
 
 ### 自定义调参（v0.3）
 

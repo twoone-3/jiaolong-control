@@ -22,6 +22,7 @@ mod method {
     pub const SYSTEM_AC_TYPE: u8 = 19;
     pub const MAX_FAN_SPEED_SWITCH: u8 = 20;
     pub const MAX_FAN_SPEED: u8 = 21;
+    pub const CPU_THERMOMETER: u8 = 22;
     pub const CPU_POWER: u8 = 23;
 }
 
@@ -83,6 +84,8 @@ pub struct VendorInfo {
     pub max_fan_level: Option<u8>,
     pub cpu_fan_rpm: Option<u16>,
     pub gpu_fan_rpm: Option<u16>,
+    /// CPU temperature in °C reported by the vendor ACPI-WMI thermometer.
+    pub cpu_temp_c: Option<u8>,
     pub ac_type: Option<AcType>,
     /// Firmware custom-power state (`CPUPower` Get): `true` while the custom
     /// temp-wall / SPL / SPPT profile is active.
@@ -185,6 +188,14 @@ impl VendorWmi {
         match self.exchange(false, method::SYSTEM_AC_TYPE, &[]) {
             Ok(r) => {
                 info.ac_type = AcType::from_raw(r[4]);
+                info.available = true;
+            }
+            Err(e) => errors.push(e.to_string()),
+        }
+
+        match self.exchange(false, method::CPU_THERMOMETER, &[]) {
+            Ok(r) => {
+                info.cpu_temp_c = (1..=125).contains(&r[4]).then_some(r[4]);
                 info.available = true;
             }
             Err(e) => errors.push(e.to_string()),

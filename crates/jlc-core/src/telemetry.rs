@@ -18,6 +18,18 @@ pub struct HostInfo {
     pub gpu_name: Option<String>,
 }
 
+/// NVIDIA GPU telemetry read through NVML (driver-provided, no admin needed).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GpuStats {
+    pub name: Option<String>,
+    pub utilization_percent: Option<f32>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub temperature_c: Option<u32>,
+    pub power_watts: Option<f32>,
+    pub clock_mhz: Option<u32>,
+}
+
 /// One non-removable storage volume.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DiskInfo {
@@ -56,6 +68,7 @@ pub struct Telemetry {
     pub primary_disk: Option<DiskInfo>,
     pub disks: Vec<DiskInfo>,
     pub power: PowerStatus,
+    pub gpu: GpuStats,
 }
 
 impl Telemetry {
@@ -81,6 +94,8 @@ pub struct SystemSampler {
     system: System,
     disks: Disks,
     host: HostInfo,
+    nvml: Option<nvml_wrapper::Nvml>,
+    nvml_gpu_name: Option<String>,
 }
 
 impl Default for SystemSampler {
@@ -100,10 +115,23 @@ impl SystemSampler {
         let disks = Disks::new_with_refreshed_list()
             .unwrap_or_else(|_| Disks::new().expect("failed to initialize disk list"));
         let host = collect_host_info(&system);
+
+        // NVML ships with the NVIDIA driver and needs no elevation. If the
+        // library is missing or the dGPU is asleep, GPU stats stay empty.
+        let nvml = nvml_wrapper::Nvml::init().ok();
+        let nvml_gpu_name = nvml.as_ref().and_then(|library| {
+            library
+                .device_by_index(0)
+                .ok()
+                .and_then(|device| device.name().ok())
+        });
+
         Self {
             system,
             disks,
             host,
+            nvml,
+            nvml_gpu_name,
         }
     }
 
@@ -160,7 +188,35 @@ impl SystemSampler {
             primary_disk,
             disks,
             power: power::power_status(),
+            gpu: self.sample_gpu(),
         }
+    }
+
+    fn sample_gpu(&self) -> GpuStats {
+        use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
+
+        let Some(library) = &self.nvml else {
+            return GpuStats::default();
+        };
+        let Ok(device) = library.device_by_index(0) else {
+            return GpuStats::default();
+        };
+
+        let mut stats = GpuStats {
+            name: self.nvml_gpu_name.clone(),
+            ..Default::default()
+        };
+        if let Ok(utilization) = device.utilization_rates() {
+            stats.utilization_percent = Some(utilization.gpu as f32);
+        }
+        if let Ok(memory) = device.memory_info() {
+            stats.memory_used_bytes = Some(memory.used);
+            stats.memory_total_bytes = Some(memory.total);
+        }
+        stats.temperature_c = device.temperature(TemperatureSensor::Gpu).ok();
+        stats.power_watts = device.power_usage().ok().map(|mw| mw as f32 / 1000.0);
+        stats.clock_mhz = device.clock_info(Clock::Graphics).ok();
+        stats
     }
 }
 
