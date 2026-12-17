@@ -171,7 +171,7 @@ fn validate_fan_change(
     let (min, max) = fan_range_for(mode, custom).ok_or(ControlError::CurrentModeUnknown)?;
     if !(min..=max).contains(&level) {
         return Err(ControlError::InvalidParameter(format!(
-            "当前模式下风扇上限需在 {min}–{max} 档之间（当前 {level} 档）"
+            "当前模式下风扇转速上限需在 {min}–{max}% 之间（当前 {level}%）"
         )));
     }
     Ok(())
@@ -316,7 +316,7 @@ fn apply_fan_level(
         return Err(ControlError::Rejected(format!(
             "读回的风扇上限为 {}",
             actual
-                .map(|v| format!("{v} 档"))
+                .map(|v| format!("{v}%"))
                 .unwrap_or_else(|| "未知".to_string())
         )));
     }
@@ -717,6 +717,55 @@ fn unix_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Per-mode saved maximum fan speed (percent of full speed, 22–58).
+///
+/// Performance and custom profiles share `fastest`; game and office modes have
+/// their own slots, matching the original control center behaviour where
+/// switching a mode also switches to that mode's saved fan speed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FanPresets {
+    pub fastest: u8,
+    pub playing: u8,
+    pub work: u8,
+}
+
+impl Default for FanPresets {
+    fn default() -> Self {
+        Self {
+            fastest: 53,
+            playing: 43,
+            work: 27,
+        }
+    }
+}
+
+impl FanPresets {
+    /// Slot used for a firmware mode. `custom` always uses the fastest slot.
+    pub fn get(&self, mode: SystemMode, custom: bool) -> u8 {
+        if custom {
+            return self.fastest;
+        }
+        match mode {
+            SystemMode::Performance => self.fastest,
+            SystemMode::Balance => self.playing,
+            SystemMode::Quiet => self.work,
+        }
+    }
+
+    pub fn set(&mut self, mode: SystemMode, custom: bool, value: u8) {
+        if custom {
+            self.fastest = value;
+            return;
+        }
+        match mode {
+            SystemMode::Performance => self.fastest = value,
+            SystemMode::Balance => self.playing = value,
+            SystemMode::Quiet => self.work = value,
+        }
+    }
+}
+
 /// Persisted user preferences.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSettings {
@@ -725,6 +774,9 @@ pub struct AppSettings {
     /// Last edited custom profile values (applied when entering custom mode).
     #[serde(default)]
     pub custom: CustomValues,
+    /// Saved fan speed ceiling per performance mode.
+    #[serde(default)]
+    pub fan: FanPresets,
 }
 
 impl Default for AppSettings {
@@ -732,6 +784,7 @@ impl Default for AppSettings {
         Self {
             refresh_interval_ms: 1000,
             custom: CustomValues::default(),
+            fan: FanPresets::default(),
         }
     }
 }
@@ -789,6 +842,11 @@ mod tests {
                 sppt: 110,
                 gpu_core_clock: 120,
             },
+            fan: FanPresets {
+                fastest: 55,
+                playing: 42,
+                work: 30,
+            },
         };
         settings.save_to(&path).unwrap();
         assert_eq!(AppSettings::load_from(&path), Some(settings.clone()));
@@ -803,9 +861,44 @@ mod tests {
     }
 
     #[test]
-    fn old_settings_without_custom_field_still_load() {
+    fn old_settings_without_custom_or_fan_fields_still_load() {
         let parsed: AppSettings = serde_json::from_str(r#"{"refresh_interval_ms": 1000}"#).unwrap();
         assert_eq!(parsed.custom, CustomValues::default());
+        assert_eq!(parsed.fan, FanPresets::default());
+    }
+
+    #[test]
+    fn fan_presets_are_stored_per_mode_and_custom_shares_fastest() {
+        let mut fan = FanPresets::default();
+        fan.set(SystemMode::Performance, false, 56);
+        fan.set(SystemMode::Balance, false, 41);
+        fan.set(SystemMode::Quiet, false, 28);
+        assert_eq!(fan.fastest, 56);
+        assert_eq!(fan.playing, 41);
+        assert_eq!(fan.work, 28);
+        assert_eq!(fan.get(SystemMode::Performance, false), 56);
+        assert_eq!(fan.get(SystemMode::Balance, false), 41);
+        assert_eq!(fan.get(SystemMode::Quiet, false), 28);
+        assert_eq!(fan.get(SystemMode::Quiet, true), 56);
+
+        fan.set(SystemMode::Quiet, true, 54);
+        assert_eq!(fan.fastest, 54);
+        assert_eq!(fan.get(SystemMode::Performance, false), 54);
+        assert_eq!(fan.work, 28);
+    }
+
+    #[test]
+    fn default_fan_presets_match_old_control_center_and_sit_inside_ranges() {
+        let fan = FanPresets::default();
+        assert_eq!((fan.fastest, fan.playing, fan.work), (53, 43, 27));
+        for (mode, value) in [
+            (SystemMode::Performance, fan.fastest),
+            (SystemMode::Balance, fan.playing),
+            (SystemMode::Quiet, fan.work),
+        ] {
+            let (min, max) = fan_range_for(Some(mode), false).unwrap();
+            assert!((min..=max).contains(&value), "{mode:?} {value}");
+        }
     }
 
     #[test]
@@ -924,7 +1017,7 @@ mod tests {
         assert_eq!(
             validate_fan_change(true, ac, jack, Some(SystemMode::Performance), false, 49),
             Err(ControlError::InvalidParameter(
-                "当前模式下风扇上限需在 50–58 档之间（当前 49 档）".to_string()
+                "当前模式下风扇转速上限需在 50–58% 之间（当前 49%）".to_string()
             ))
         );
         assert_eq!(
@@ -938,7 +1031,7 @@ mod tests {
         assert_eq!(
             validate_fan_change(true, ac, jack, Some(SystemMode::Quiet), false, 36),
             Err(ControlError::InvalidParameter(
-                "当前模式下风扇上限需在 22–35 档之间（当前 36 档）".to_string()
+                "当前模式下风扇转速上限需在 22–35% 之间（当前 36%）".to_string()
             ))
         );
         assert_eq!(

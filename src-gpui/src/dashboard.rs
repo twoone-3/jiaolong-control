@@ -77,7 +77,6 @@ pub struct Dashboard {
     page: Page,
     settings: AppSettings,
     draft: CustomValues,
-    fan_draft: Option<u8>,
 }
 
 impl Dashboard {
@@ -106,9 +105,38 @@ impl Dashboard {
                     .await;
                 let alive = this.update(cx, |this, cx| {
                     let next = this.sampler.latest();
-                    if next.sampled_at_unix_ms != this.snapshot.sampled_at_unix_ms {
-                        this.snapshot = next;
-                        cx.notify();
+                    if next.sampled_at_unix_ms == this.snapshot.sampled_at_unix_ms {
+                        return;
+                    }
+                    let previous_mode = this.snapshot.vendor.mode;
+                    let was_available = this.snapshot.vendor.available;
+                    let was_custom = this.snapshot.is_custom_active();
+                    this.snapshot = next;
+                    cx.notify();
+
+                    // Follow firmware-side mode switches (hotkey / OSD) with the
+                    // saved fan ceiling of the new mode, like the old control center.
+                    let now_custom = this.snapshot.is_custom_active();
+                    if was_available
+                        && this.snapshot.vendor.available
+                        && !was_custom
+                        && !now_custom
+                        && this.snapshot.vendor.mode != previous_mode
+                        && let Some(id) = this.active_mode()
+                    {
+                        let title = vl::mode_spec(id).title_zh;
+                        match this.sync_saved_fan(id) {
+                            Ok(level) => this.set_notice(
+                                Notice::success(format!("已切换到{title} · 转速上限 {level}%")),
+                                cx,
+                            ),
+                            Err(err) => this.set_notice(
+                                Notice::error(format!(
+                                    "已切换到{title}，但转速上限同步失败：{err}"
+                                )),
+                                cx,
+                            ),
+                        }
                     }
                 });
                 if alive.is_err() {
@@ -126,7 +154,6 @@ impl Dashboard {
             page,
             settings,
             draft,
-            fan_draft: None,
         }
     }
 
@@ -138,48 +165,89 @@ impl Dashboard {
         self.active_mode().map(vl::fan_level_range)
     }
 
+    fn saved_fan_for(&self, id: ModeId) -> u8 {
+        let (mode, custom) = fan_preset_key(id);
+        self.settings.fan.get(mode, custom)
+    }
+
+    fn save_fan_for(&mut self, id: ModeId, value: u8) {
+        let (mode, custom) = fan_preset_key(id);
+        self.settings.fan.set(mode, custom, value);
+        let _ = self.settings.save();
+    }
+
     fn current_fan_level(&self) -> Option<u8> {
-        let (min, max) = self.fan_range()?;
-        let raw = self
-            .fan_draft
-            .or(self.snapshot.vendor.max_fan_level)
-            .or_else(|| self.active_mode().map(vl::default_fan_level))?;
-        Some(raw.clamp(min, max))
+        let id = self.active_mode()?;
+        let (min, max) = vl::fan_level_range(id);
+        let saved = self.saved_fan_for(id).clamp(min, max);
+        let raw = self.snapshot.vendor.max_fan_level.unwrap_or(saved);
+        // Mirror the old control center: use the firmware value while it is
+        // legal for this mode, otherwise fall back to the saved preset.
+        Some(if (min..=max).contains(&raw) {
+            raw
+        } else {
+            saved
+        })
+    }
+
+    /// Writes a fan ceiling and remembers it for the current mode.
+    fn apply_fan_value(&mut self, id: ModeId, level: u8, cx: &mut Context<Self>) {
+        match self.sampler.set_fan_level(level) {
+            Ok(()) => {
+                self.save_fan_for(id, level);
+                self.snapshot = self.sampler.latest();
+                let title = vl::mode_spec(id).title_zh;
+                self.set_notice(
+                    Notice::success(format!("{title}转速上限已设为 {level}%")),
+                    cx,
+                );
+            }
+            Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
+        }
     }
 
     fn step_fan(&mut self, delta: i32, cx: &mut Context<Self>) {
-        let Some((min, max)) = self.fan_range() else {
+        let Some(id) = self.active_mode() else {
             self.set_notice(
                 Notice::error("厂商 ACPI-WMI 接口不可用，请以管理员身份运行程序"),
                 cx,
             );
             return;
         };
-        let current = self.current_fan_level().unwrap_or(min);
+        let (min, max) = vl::fan_level_range(id);
+        let current = self
+            .current_fan_level()
+            .unwrap_or_else(|| self.saved_fan_for(id).clamp(min, max));
         let next = step_u8(current, delta, min, max);
         if next == current {
             return;
         }
-        self.fan_draft = Some(next);
-        cx.notify();
+        self.apply_fan_value(id, next, cx);
     }
 
-    fn apply_fan(&mut self, cx: &mut Context<Self>) {
-        let Some(level) = self.current_fan_level() else {
+    fn reset_fan(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.active_mode() else {
             self.set_notice(
                 Notice::error("厂商 ACPI-WMI 接口不可用，请以管理员身份运行程序"),
                 cx,
             );
             return;
         };
-        match self.sampler.set_fan_level(level) {
-            Ok(()) => {
-                self.fan_draft = None;
-                self.snapshot = self.sampler.latest();
-                self.set_notice(Notice::success(format!("已将风扇上限设为 {level} 档")), cx);
-            }
-            Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
-        }
+        let (min, max) = vl::fan_level_range(id);
+        let level = vl::default_fan_level(id).clamp(min, max);
+        self.apply_fan_value(id, level, cx);
+    }
+
+    /// Applies the saved fan ceiling of `id` after a mode transition.
+    fn sync_saved_fan(&mut self, id: ModeId) -> Result<u8, String> {
+        let (min, max) = vl::fan_level_range(id);
+        let level = self.saved_fan_for(id).clamp(min, max);
+        self.sampler
+            .set_fan_level(level)
+            .map_err(|err| err.to_string())?;
+        self.save_fan_for(id, level);
+        self.snapshot = self.sampler.latest();
+        Ok(level)
     }
 
     fn apply_refresh_interval(&mut self, ms: u64, cx: &mut Context<Self>) {
@@ -203,7 +271,6 @@ impl Dashboard {
             .set_refresh_interval(defaults.refresh_interval_ms);
         self.settings = defaults.clone();
         self.draft = defaults.custom;
-        self.fan_draft = None;
         let _ = self.settings.save();
         self.set_notice(
             Notice::success("已恢复默认设置（未向硬件写入任何参数）"),
@@ -268,7 +335,16 @@ impl Dashboard {
         match self.sampler.set_system_mode(mode) {
             Ok(()) => {
                 self.snapshot = self.sampler.latest();
-                self.set_notice(Notice::success(format!("已切换到{title}")), cx);
+                match self.sync_saved_fan(id) {
+                    Ok(level) => self.set_notice(
+                        Notice::success(format!("已切换到{title} · 转速上限 {level}%")),
+                        cx,
+                    ),
+                    Err(err) => self.set_notice(
+                        Notice::error(format!("已切换到{title}，但转速上限同步失败：{err}")),
+                        cx,
+                    ),
+                }
             }
             Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
         }
@@ -414,12 +490,20 @@ impl Dashboard {
                 self.settings.custom = values;
                 let _ = self.settings.save();
                 self.snapshot = self.sampler.latest();
-                let message = if active {
-                    "已应用自定义参数"
+                if active {
+                    self.set_notice(Notice::success("已应用自定义参数"), cx);
                 } else {
-                    "已进入自定义模式"
-                };
-                self.set_notice(Notice::success(message), cx);
+                    match self.sync_saved_fan(ModeId::Custom) {
+                        Ok(level) => self.set_notice(
+                            Notice::success(format!("已进入自定义模式 · 转速上限 {level}%")),
+                            cx,
+                        ),
+                        Err(err) => self.set_notice(
+                            Notice::error(format!("已进入自定义模式，但转速上限同步失败：{err}")),
+                            cx,
+                        ),
+                    }
+                }
             }
             Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
         }
@@ -429,7 +513,19 @@ impl Dashboard {
         match self.sampler.leave_custom() {
             Ok(()) => {
                 self.snapshot = self.sampler.latest();
-                self.set_notice(Notice::success("已退出自定义模式并恢复默认显卡时钟"), cx);
+                match self.active_mode().map(|id| self.sync_saved_fan(id)) {
+                    Some(Ok(level)) => self.set_notice(
+                        Notice::success(format!("已退出自定义模式 · 转速上限 {level}%")),
+                        cx,
+                    ),
+                    Some(Err(err)) => self.set_notice(
+                        Notice::error(format!("已退出自定义模式，但转速上限同步失败：{err}")),
+                        cx,
+                    ),
+                    None => {
+                        self.set_notice(Notice::success("已退出自定义模式并恢复默认显卡时钟"), cx)
+                    }
+                }
             }
             Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
         }
@@ -960,7 +1056,7 @@ impl Dashboard {
             .unwrap_or_else(|| "—".to_string());
         let max_fan = v
             .max_fan_level
-            .map(|level| format!("{level} 档"))
+            .map(|level| format!("{level}%"))
             .unwrap_or_else(|| "—".to_string());
 
         theme::panel()
@@ -1849,15 +1945,15 @@ impl Dashboard {
                             ),
                     )
                     .child(metric_row(
-                        "允许档位",
+                        "允许范围",
                         range
-                            .map(|(min, max)| format!("{min}–{max} 档"))
+                            .map(|(min, max)| format!("{min}–{max}%"))
                             .unwrap_or_else(|| "—".to_string()),
                     ))
                     .child(metric_row(
-                        "固件上限",
-                        v.max_fan_level
-                            .map(|level| format!("{level} 档"))
+                        "当前上限",
+                        self.current_fan_level()
+                            .map(|level| format!("{level}%"))
                             .unwrap_or_else(|| "—".to_string()),
                     ))
                     .child(metric_row(
@@ -1872,7 +1968,7 @@ impl Dashboard {
                         div()
                             .text_size(px(13.))
                             .text_color(theme::muted())
-                            .child("档位范围随性能模式变化"),
+                            .child("每个模式独立保存转速上限"),
                     ),
             );
 
@@ -1945,7 +2041,6 @@ impl Dashboard {
     fn fan_page_control(&self, cx: &mut Context<Self>) -> Div {
         let range = self.fan_range();
         let current = self.current_fan_level();
-        let firmware = self.snapshot.vendor.max_fan_level;
         let (min, max) = range.unwrap_or((22, 58));
         let fraction = current
             .map(|value| {
@@ -1957,32 +2052,9 @@ impl Dashboard {
             })
             .unwrap_or(0.0);
 
-        let apply = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(7.))
-            .h(px(42.))
-            .px(px(20.))
-            .bg(theme::accent())
-            .rounded(px(theme::radius_small()))
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::accent().opacity(0.84)))
-            .id("fan-apply")
-            .child(
-                Icon::new(IconName::Fan)
-                    .with_size(Size::Size(px(16.)))
-                    .text_color(theme::on_accent()),
-            )
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::on_accent())
-                    .child("应用风扇上限"),
-            )
+        let reset = outline_action("fan-reset", IconName::RotateCcw, "恢复当前模式默认转速")
             .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
-                this.apply_fan(cx);
+                this.reset_fan(cx);
             }));
 
         theme::panel()
@@ -1994,14 +2066,14 @@ impl Dashboard {
                     .justify_between()
                     .child(panel_header(
                         IconName::Gauge,
-                        "风扇上限",
-                        "MAX FAN LEVEL",
+                        "风扇转速上限",
+                        "FAN SPEED LIMIT",
                         theme::accent(),
                     ))
                     .child(chip_with_dot(
-                        match firmware {
-                            Some(level) => format!("固件当前 {level} 档"),
-                            None => "固件上限 —".to_string(),
+                        match current {
+                            Some(level) => format!("当前 {level}%"),
+                            None => "当前上限 —".to_string(),
                         },
                         theme::accent(),
                         theme::secondary(),
@@ -2017,7 +2089,7 @@ impl Dashboard {
                         div()
                             .flex()
                             .items_end()
-                            .gap(px(6.))
+                            .gap(px(4.))
                             .child(
                                 div()
                                     .font_family(theme::numeric_font())
@@ -2037,9 +2109,9 @@ impl Dashboard {
                             .child(
                                 div()
                                     .pb(px(9.))
-                                    .text_size(px(16.))
+                                    .text_size(px(20.))
                                     .text_color(theme::secondary())
-                                    .child("档"),
+                                    .child("%"),
                             ),
                     )
                     .child(
@@ -2068,7 +2140,7 @@ impl Dashboard {
                                             .text_size(px(13.5))
                                             .text_color(theme::secondary())
                                             .child(if range.is_some() {
-                                                format!("当前模式下允许 {min}–{max} 档")
+                                                format!("当前模式允许 {min}–{max}% 风扇转速上限")
                                             } else {
                                                 "连接固件后显示允许范围".to_string()
                                             }),
@@ -2077,7 +2149,7 @@ impl Dashboard {
                                         div()
                                             .text_size(px(13.))
                                             .text_color(theme::muted())
-                                            .child(format!("范围 {min}–{max} 档")),
+                                            .child("点击 − / + 立即生效"),
                                     ),
                             ),
                     ),
@@ -2088,13 +2160,13 @@ impl Dashboard {
                     .items_center()
                     .gap(px(16.))
                     .mt(px(24.))
-                    .child(apply)
+                    .child(reset)
                     .child(
                         div()
                             .flex_1()
                             .text_size(px(13.5))
-                            .text_color(theme::muted())
-                            .child("写入后启用最大风扇上限（MaxFanSpeedSwitch=ON）并读回校验；范围随性能模式变化：狂飙 / 自定义 50–58 · 游戏 35–50 · 办公 22–35。"),
+                            .text_color(theme::secondary())
+                            .child("每个性能模式独立保存风扇转速上限，切换模式时自动套用对应值（自定义模式与狂飙模式共用同一上限）。写入后启用最大风扇上限并读回校验。"),
                     ),
             )
             .child(
@@ -2102,7 +2174,7 @@ impl Dashboard {
                     .mt(px(16.))
                     .text_size(px(13.))
                     .text_color(theme::muted())
-                    .child("需要管理员权限、交流电源与非 USB-C 供电；切换性能模式后请按新模式重新确认上限。"),
+                    .child("可调范围：狂飙 / 自定义 50–58% · 游戏 35–50% · 办公 22–35%。需要管理员权限、交流电源与非 USB-C 供电。"),
             )
     }
 
@@ -2704,25 +2776,31 @@ fn notice_toast(notice: &Notice) -> Div {
     };
     div()
         .absolute()
-        .top(px(48.))
-        .right(px(20.))
+        .bottom(px(26.))
+        .left(px(0.))
+        .right(px(0.))
         .flex()
-        .items_center()
-        .gap(px(10.))
-        .min_w(px(240.))
-        .max_w(px(540.))
-        .px(px(16.))
-        .py(px(12.))
-        .bg(rgb(0x232B38))
-        .border_1()
-        .border_color(color.opacity(0.5))
-        .rounded(px(theme::radius()))
-        .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(color))
+        .justify_center()
         .child(
             div()
-                .text_size(px(14.5))
-                .text_color(theme::text())
-                .child(notice.text.clone()),
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .min_w(px(280.))
+                .max_w(px(620.))
+                .px(px(20.))
+                .py(px(14.))
+                .bg(rgb(0x232B38))
+                .border_1()
+                .border_color(color.opacity(0.5))
+                .rounded(px(theme::radius()))
+                .child(div().size(px(8.)).flex_shrink_0().rounded_full().bg(color))
+                .child(
+                    div()
+                        .text_size(px(14.5))
+                        .text_color(theme::text())
+                        .child(notice.text.clone()),
+                ),
         )
 }
 
@@ -2754,6 +2832,16 @@ fn step_hint(kicker: &'static str) -> &'static str {
         "SPL" => "R7 75–85",
         "SPPT" => "短时可高于 SPL",
         _ => "100 为默认",
+    }
+}
+
+/// Maps a UI mode to its saved fan preset slot (custom shares performance).
+fn fan_preset_key(id: ModeId) -> (SystemMode, bool) {
+    match id {
+        ModeId::Performance => (SystemMode::Performance, false),
+        ModeId::Balance => (SystemMode::Balance, false),
+        ModeId::Quiet => (SystemMode::Quiet, false),
+        ModeId::Custom => (SystemMode::Performance, true),
     }
 }
 
