@@ -15,10 +15,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use jlc_core::vendor::VendorError;
 use jlc_core::{
     AcType, GpuClock, HostInfo, PowerSource, SystemMode, SystemSampler, Telemetry, VendorInfo,
-    VendorWmi, power,
+    VendorWmi, cpu_tune, gpu_tune, power,
 };
 use jlc_view_logic::fan_level_rpm;
 use serde::{Deserialize, Serialize};
+
+pub use jlc_core::cpu_tune::{
+    CPU_FREQ_DEFAULT_MHZ, CPU_FREQ_MAX_MHZ, CPU_FREQ_MIN_MHZ, CPU_FREQ_STEP_MHZ, WindowsPowerMode,
+};
+pub use jlc_core::gpu_tune::{
+    GPU_CLOCK_DEFAULT_LIMIT_MHZ, GPU_CLOCK_DEFAULT_LOCK_MHZ, GPU_CLOCK_MAX_MHZ, GPU_CLOCK_MIN_MHZ,
+    GPU_CLOCK_STEP_MHZ,
+};
+pub use jlc_core::{query_live_clock, read_windows_power_mode};
 
 /// Safe defaults and ranges for the custom power profile (R7 7745HX target).
 pub const TEMP_WALL_MIN: u8 = 44;
@@ -112,6 +121,8 @@ pub enum ControlError {
     Timeout,
     #[error("控制线程不可用")]
     WorkerGone,
+    #[error("{0}")]
+    Tune(String),
 }
 
 /// Pure safety gate for firmware mode changes. Mirrors the original control
@@ -467,6 +478,23 @@ enum Command {
         interval_ms: u64,
         reply: SyncSender<Result<(), ControlError>>,
     },
+    SetGpuClock {
+        limit_mhz: Option<u16>,
+        lock_mhz: Option<u16>,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
+    SetCpuMaxFrequency {
+        mhz: Option<u16>,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
+    SetTurboDisabled {
+        disabled: bool,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
+    SetWindowsPowerMode {
+        mode: WindowsPowerMode,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
 }
 
 /// Background sampler and control worker.
@@ -480,6 +508,20 @@ pub struct Sampler {
 impl Sampler {
     /// Spawns the worker thread. `interval` is clamped to at least 250 ms.
     pub fn start(interval: Duration) -> Self {
+        Self::start_internal(interval, None, None)
+    }
+
+    /// Like [`Sampler::start`], and re-applies saved GPU clock limit/lock
+    /// settings once on startup (nvidia-smi clock locks do not survive a reboot).
+    pub fn start_with_gpu_clocks(
+        interval: Duration,
+        limit_mhz: Option<u16>,
+        lock_mhz: Option<u16>,
+    ) -> Self {
+        Self::start_internal(interval, limit_mhz, lock_mhz)
+    }
+
+    fn start_internal(interval: Duration, limit_mhz: Option<u16>, lock_mhz: Option<u16>) -> Self {
         let interval = interval.max(Duration::from_millis(250));
         let latest = Arc::new(RwLock::new(Arc::new(Snapshot::default())));
         let stop = Arc::new(AtomicBool::new(false));
@@ -489,7 +531,16 @@ impl Sampler {
         let stop_for_thread = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
             .name("jlc-sampler".into())
-            .spawn(move || run_sampler(latest_for_thread, stop_for_thread, interval, command_rx))
+            .spawn(move || {
+                run_sampler(
+                    latest_for_thread,
+                    stop_for_thread,
+                    interval,
+                    command_rx,
+                    limit_mhz,
+                    lock_mhz,
+                )
+            })
             .ok();
 
         Self {
@@ -551,6 +602,34 @@ impl Sampler {
     pub fn set_refresh_interval(&self, interval_ms: u64) -> Result<(), ControlError> {
         self.send(|reply| Command::SetRefreshInterval { interval_ms, reply })
     }
+
+    /// Applies the GPU clock limit / lock through `nvidia-smi`.
+    pub fn set_gpu_clock(
+        &self,
+        limit_mhz: Option<u16>,
+        lock_mhz: Option<u16>,
+    ) -> Result<(), ControlError> {
+        self.send(|reply| Command::SetGpuClock {
+            limit_mhz,
+            lock_mhz,
+            reply,
+        })
+    }
+
+    /// Caps the CPU maximum frequency (`None` removes the cap).
+    pub fn set_cpu_max_frequency(&self, mhz: Option<u16>) -> Result<(), ControlError> {
+        self.send(|reply| Command::SetCpuMaxFrequency { mhz, reply })
+    }
+
+    /// Disables or restores turbo boost.
+    pub fn set_turbo_disabled(&self, disabled: bool) -> Result<(), ControlError> {
+        self.send(|reply| Command::SetTurboDisabled { disabled, reply })
+    }
+
+    /// Switches the Windows 11 power mode overlay.
+    pub fn set_windows_power_mode(&self, mode: WindowsPowerMode) -> Result<(), ControlError> {
+        self.send(|reply| Command::SetWindowsPowerMode { mode, reply })
+    }
 }
 
 impl Drop for Sampler {
@@ -567,7 +646,14 @@ fn run_sampler(
     stop: Arc<AtomicBool>,
     mut interval: Duration,
     commands: Receiver<Command>,
+    initial_gpu_limit_mhz: Option<u16>,
+    initial_gpu_lock_mhz: Option<u16>,
 ) {
+    // Re-apply a saved GPU clock range once; CPU limits and the Windows power
+    // mode live in the power scheme and already persist across reboots.
+    if initial_gpu_limit_mhz.is_some() || initial_gpu_lock_mhz.is_some() {
+        let _ = gpu_tune::apply_gpu_clock_range(initial_gpu_limit_mhz, initial_gpu_lock_mhz);
+    }
     let mut system = SystemSampler::new();
     let host = system.host().clone();
     let cpu_brand = host.cpu_brand.clone();
@@ -686,6 +772,30 @@ fn handle_command(
             *interval = Duration::from_millis(interval_ms.clamp(250, 10_000));
             finish_command(Ok(()), vendor_info, latest, last_vendor_poll, reply);
         }
+        Command::SetGpuClock {
+            limit_mhz,
+            lock_mhz,
+            reply,
+        } => {
+            let result = gpu_tune::apply_gpu_clock_range(limit_mhz, lock_mhz)
+                .map_err(|err| ControlError::Tune(err.to_string()));
+            finish_command(result, vendor_info, latest, last_vendor_poll, reply);
+        }
+        Command::SetCpuMaxFrequency { mhz, reply } => {
+            let result =
+                cpu_tune::set_max_frequency(mhz).map_err(|err| ControlError::Tune(err.to_string()));
+            finish_command(result, vendor_info, latest, last_vendor_poll, reply);
+        }
+        Command::SetTurboDisabled { disabled, reply } => {
+            let result = cpu_tune::set_turbo_disabled(disabled)
+                .map_err(|err| ControlError::Tune(err.to_string()));
+            finish_command(result, vendor_info, latest, last_vendor_poll, reply);
+        }
+        Command::SetWindowsPowerMode { mode, reply } => {
+            let result = cpu_tune::set_windows_power_mode(mode)
+                .map_err(|err| ControlError::Tune(err.to_string()));
+            finish_command(result, vendor_info, latest, last_vendor_poll, reply);
+        }
     }
 }
 
@@ -771,6 +881,49 @@ impl FanPresets {
     }
 }
 
+/// GPU / CPU frequency controls (applied through nvidia-smi and the Windows
+/// power scheme). Values are kept even while a toggle is off so re-enabling
+/// restores the user's preferred clock.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ClockSettings {
+    pub gpu_limit_enabled: bool,
+    pub gpu_limit_mhz: u16,
+    pub gpu_lock_enabled: bool,
+    pub gpu_lock_mhz: u16,
+    pub cpu_max_enabled: bool,
+    pub cpu_max_mhz: u16,
+    pub turbo_disabled: bool,
+}
+
+impl Default for ClockSettings {
+    fn default() -> Self {
+        Self {
+            gpu_limit_enabled: false,
+            gpu_limit_mhz: GPU_CLOCK_DEFAULT_LIMIT_MHZ,
+            gpu_lock_enabled: false,
+            gpu_lock_mhz: GPU_CLOCK_DEFAULT_LOCK_MHZ,
+            cpu_max_enabled: false,
+            cpu_max_mhz: CPU_FREQ_DEFAULT_MHZ,
+            turbo_disabled: false,
+        }
+    }
+}
+
+impl ClockSettings {
+    pub fn gpu_limit(&self) -> Option<u16> {
+        self.gpu_limit_enabled.then_some(self.gpu_limit_mhz)
+    }
+
+    pub fn gpu_lock(&self) -> Option<u16> {
+        self.gpu_lock_enabled.then_some(self.gpu_lock_mhz)
+    }
+
+    pub fn cpu_max(&self) -> Option<u16> {
+        self.cpu_max_enabled.then_some(self.cpu_max_mhz)
+    }
+}
+
 /// Persisted user preferences.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppSettings {
@@ -782,6 +935,9 @@ pub struct AppSettings {
     /// Saved fan speed ceiling per performance mode.
     #[serde(default)]
     pub fan: FanPresets,
+    /// GPU / CPU frequency controls.
+    #[serde(default)]
+    pub clocks: ClockSettings,
 }
 
 impl Default for AppSettings {
@@ -790,6 +946,7 @@ impl Default for AppSettings {
             refresh_interval_ms: 1000,
             custom: CustomValues::default(),
             fan: FanPresets::default(),
+            clocks: ClockSettings::default(),
         }
     }
 }
@@ -852,6 +1009,15 @@ mod tests {
                 playing: 42,
                 work: 30,
             },
+            clocks: ClockSettings {
+                gpu_limit_enabled: true,
+                gpu_limit_mhz: 1800,
+                gpu_lock_enabled: false,
+                gpu_lock_mhz: 1500,
+                cpu_max_enabled: true,
+                cpu_max_mhz: 3500,
+                turbo_disabled: true,
+            },
         };
         settings.save_to(&path).unwrap();
         assert_eq!(AppSettings::load_from(&path), Some(settings.clone()));
@@ -870,6 +1036,25 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(r#"{"refresh_interval_ms": 1000}"#).unwrap();
         assert_eq!(parsed.custom, CustomValues::default());
         assert_eq!(parsed.fan, FanPresets::default());
+        assert_eq!(parsed.clocks, ClockSettings::default());
+    }
+
+    #[test]
+    fn clock_settings_defaults_and_optional_fields() {
+        let clocks = ClockSettings::default();
+        assert_eq!(clocks.gpu_limit_mhz, 2000);
+        assert_eq!(clocks.gpu_lock_mhz, 2300);
+        assert_eq!(clocks.cpu_max_mhz, 3000);
+        assert_eq!(clocks.gpu_limit(), None);
+        assert_eq!(clocks.gpu_lock(), None);
+        assert_eq!(clocks.cpu_max(), None);
+        assert!(!clocks.turbo_disabled);
+
+        let parsed: ClockSettings =
+            serde_json::from_str(r#"{"gpu_lock_enabled":true,"cpu_max_enabled":true}"#).unwrap();
+        assert_eq!(parsed.gpu_lock(), Some(2300));
+        assert_eq!(parsed.cpu_max(), Some(3000));
+        assert_eq!(parsed.gpu_limit(), None);
     }
 
     #[test]

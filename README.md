@@ -7,6 +7,8 @@
 
 ![自定义调参](docs/images/custom-tuning.png)
 
+![频率调节](docs/images/clocks.png)
+
 ![设置](docs/images/settings.png)
 
 ## 项目边界
@@ -18,13 +20,13 @@
 
 ## 当前状态
 
-**v0.5.0 · 概览页风扇控制 + 设置页**。
+**v0.5.0 · 概览页风扇控制 + 频率调节页 + 设置页**。
 
 ### 界面设计
 
 - 主背景 `#13161C`，卡片 `#1C212B` + 1px 半透明微光描边 `rgba(255,255,255,0.08)` + 12px 圆角
 - 全局强调色只有两种：**电光青 `#00E5FF`** 与 **琥珀橙 `#FF9100`**（仅用于狂暴模式与高温警示）
-- 左侧 64px 极窄图标导航栏（概览 / 自定义调参 / 设置，带悬浮提示）
+- 左侧 64px 极窄图标导航栏（概览 / 自定义调参 / 频率调节 / 设置，带悬浮提示）
 - 右侧 Bento Grid：CPU / GPU / 风扇卡片（风扇卡片内直接调节转速上限）+ 性能模式 / 内存 / 存储模块
 - 图标使用 GPUI Kit `AllAssets` 的完整 Lucide 图标集
 - 硬件读数使用无衬线等宽数字字体（Bahnschrift）、极细 3px 线性进度条与环形仪表盘；克制、通透，无斜切角与厚重渐变
@@ -53,6 +55,14 @@
   - 风扇转速上限直接在卡片上以 **RPM** 显示和调节（例如 5300 RPM；固件值每 1 代表 100 RPM），支持 − / + 步进（每次 100 RPM）与**拖动滑块**，松开即写入 `MaxFanSpeedSwitch=ON` 与 `MaxFanSpeed`（方法 20 / 21）并读回校验
   - **每个性能模式独立保存转速上限**（狂飙 / 自定义共用同一上限 5000–5800 RPM、游戏 3500–5000 RPM、办公 2200–3500 RPM；默认 5300 / 4300 / 2700 RPM，与旧版控制中心一致），切换模式（包括 Fn 快捷键等固件侧切换）时自动套用对应模式的保存值
   - 受管理员权限、交流电源、非 USB-C 供电校验，失败通过底部 Toast 提示
+- **频率调节页**（图标导航栏「频率调节」）：
+  - **显卡频率上限**：400–2450 MHz 滑块（步进 50 MHz），开启后执行 `nvidia-smi -lgc 0,max` 限制最高频率
+  - **显卡锁定频率**：400–2450 MHz 滑块（默认 2300 MHz），开启后执行 `nvidia-smi -lgc lock,lock` 并读回 `clocks.gr` 校验；锁频优先于上限，关闭后按仍开启的上限回写或 `-rgc` 解除
+  - **CPU 最高频率**：1500–5400 MHz 滑块（默认 3000 MHz），通过 Windows 电源方案处理器性能设置（`PROCFREQMAX`，AC/DC 同步）限制频率；关闭时写 0 解除限制
+  - **关闭睿频**：通过处理器性能提升模式（`PERFBOOSTMODE`）关闭 / 恢复睿频
+  - **Windows 电源模式**：最佳能效 / 平衡 / 最佳性能（Windows 11 电源覆盖方案 `powercfg /overlaysetactive`），启动时从注册表读取当前值
+  - 所有开关与滑块松开立即生效并保存到 `settings.json`；显卡上限 / 锁频在下次启动时会自动重新应用；「恢复默认」解除显卡限制、取消 CPU 频率上限、恢复睿频并切回平衡模式
+  - 缺少管理员权限时显卡锁频会提示「需要管理员权限才能修改显卡频率」
 - **设置页**（图标导航栏「设置」）：
   - 采样刷新间隔：0.5 秒 / 1 秒 / 2 秒，**运行时立即生效**并保存
   - 查看配置文件路径、打开配置目录、恢复默认设置（只重置本地配置，不写固件）
@@ -60,7 +70,7 @@
 - 界面精简：无独立风扇页，卡片只保留数值、单位与必要操作，说明文字不再重复堆叠
 - 没有管理员权限时自动降级为“仅系统遥测”，并明确提示需要管理员权限
 
-**还没做**（见 [路线图](docs/roadmap.md)）：风扇曲线编辑、托盘常驻、开机自启的可视化开关、安装包与代码签名。
+**还没做**（见 [路线图](docs/roadmap.md)）：显卡 / 显存超频（NVAPI）、温度曲线、键盘与氛围灯 RGB、独显直连 / Fn / 触摸板 / 数字键锁定等系统开关、音效与 OSD、风扇曲线编辑、托盘常驻、安装包与代码签名。
 
 ## 技术栈
 
@@ -167,4 +177,4 @@ cargo build --release -p jiaolong-control
 
 ### English summary
 
-**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.5 adds **mode-aware fan speed control directly on the overview fan card** (RPM gauges, RPM stepping and maximum fan speed writing with read-back verification) and a **settings page** (live refresh interval, config folder actions, default reset and system/permission overview) on top of the **Fluent Design 2.0 inspired slate + acrylic Bento UI**, NVIDIA GPU telemetry via NVML, firmware performance-mode switching and the custom tuning page (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`). Tray support and packaging are on the roadmap. Licensed under Apache-2.0.
+**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.5 adds **mode-aware fan speed control directly on the overview fan card** (RPM gauges, RPM stepping and maximum fan speed writing with read-back verification), a **clocks page** (GPU clock limit/lock via `nvidia-smi`, a CPU frequency cap, turbo boost toggle and the Windows power mode) and a **settings page** (live refresh interval, config folder actions, default reset and system/permission overview) on top of the **Fluent Design 2.0 inspired slate + acrylic Bento UI**, NVIDIA GPU telemetry via NVML, firmware performance-mode switching and the custom tuning page (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`). Tray support and packaging are on the roadmap. Licensed under Apache-2.0.

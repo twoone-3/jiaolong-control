@@ -11,8 +11,10 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue}
 use gpui_kit::component::{Icon, Sizable, Size, TitleBar};
 use gpui_kit::*;
 use jlc_app::{
-    AppSettings, CustomValues, GPU_CLOCK_DEFAULT, GPU_CLOCK_MAX, GPU_CLOCK_MIN, SPPT_MAX, SPPT_MIN,
-    Sampler, Snapshot, TEMP_WALL_MAX, TEMP_WALL_MIN, spl_range,
+    AppSettings, CPU_FREQ_MAX_MHZ, CPU_FREQ_MIN_MHZ, CPU_FREQ_STEP_MHZ, ClockSettings,
+    CustomValues, GPU_CLOCK_DEFAULT, GPU_CLOCK_MAX, GPU_CLOCK_MAX_MHZ, GPU_CLOCK_MIN,
+    GPU_CLOCK_MIN_MHZ, GPU_CLOCK_STEP_MHZ, SPPT_MAX, SPPT_MIN, Sampler, Snapshot, TEMP_WALL_MAX,
+    TEMP_WALL_MIN, WindowsPowerMode, spl_range,
 };
 use jlc_core::{AcType, PowerSource, SystemMode};
 use jlc_view_logic::{self as vl, ModeId, ModeSpec};
@@ -58,6 +60,7 @@ impl Notice {
 enum Page {
     Overview,
     Custom,
+    Clocks,
     Settings,
 }
 
@@ -82,6 +85,12 @@ pub struct Dashboard {
     spl_slider: Entity<SliderState>,
     sppt_slider: Entity<SliderState>,
     gpu_slider: Entity<SliderState>,
+    gpu_limit_slider: Entity<SliderState>,
+    gpu_lock_slider: Entity<SliderState>,
+    cpu_max_slider: Entity<SliderState>,
+    /// Draft / confirmed clock state for the clocks page.
+    clocks: ClockSettings,
+    windows_power: WindowsPowerMode,
     /// Fan value while the slider is being dragged, before the write on release.
     fan_live: Option<u8>,
     _subscriptions: Vec<Subscription>,
@@ -96,11 +105,19 @@ impl Dashboard {
             .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
                 "overview" => Some(Page::Overview),
                 "custom" => Some(Page::Custom),
+                "clocks" => Some(Page::Clocks),
                 "settings" => Some(Page::Settings),
                 _ => None,
             })
             .unwrap_or(Page::Overview);
-        let sampler = Sampler::start(settings.interval());
+        let clocks = settings.clocks;
+        let windows_power =
+            jlc_app::read_windows_power_mode().unwrap_or(WindowsPowerMode::Balanced);
+        let sampler = Sampler::start_with_gpu_clocks(
+            settings.interval(),
+            clocks.gpu_limit(),
+            clocks.gpu_lock(),
+        );
         let snapshot = sampler.latest();
 
         let (spl_min, spl_max) = spl_range(&snapshot.host.cpu_brand);
@@ -140,6 +157,28 @@ impl Dashboard {
                 .default_value(f32::from(draft.gpu_core_clock))
         });
 
+        let gpu_limit_slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(GPU_CLOCK_MIN_MHZ))
+                .max(f32::from(GPU_CLOCK_MAX_MHZ))
+                .step(f32::from(GPU_CLOCK_STEP_MHZ))
+                .default_value(f32::from(clocks.gpu_limit_mhz))
+        });
+        let gpu_lock_slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(GPU_CLOCK_MIN_MHZ))
+                .max(f32::from(GPU_CLOCK_MAX_MHZ))
+                .step(f32::from(GPU_CLOCK_STEP_MHZ))
+                .default_value(f32::from(clocks.gpu_lock_mhz))
+        });
+        let cpu_max_slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(CPU_FREQ_MIN_MHZ))
+                .max(f32::from(CPU_FREQ_MAX_MHZ))
+                .step(f32::from(CPU_FREQ_STEP_MHZ))
+                .default_value(f32::from(clocks.cpu_max_mhz))
+        });
+
         let mut subscriptions = Vec::new();
         subscriptions.push(
             cx.subscribe(&fan_slider, |this, _slider, event: &SliderEvent, cx| {
@@ -166,6 +205,24 @@ impl Dashboard {
                 this.on_custom_slider_event(CustomField::GpuClock, event, cx);
             }),
         );
+        subscriptions.push(cx.subscribe(
+            &gpu_limit_slider,
+            |this, _slider, event: &SliderEvent, cx| {
+                this.on_gpu_limit_slider_event(event, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &gpu_lock_slider,
+            |this, _slider, event: &SliderEvent, cx| {
+                this.on_gpu_lock_slider_event(event, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &cpu_max_slider,
+            |this, _slider, event: &SliderEvent, cx| {
+                this.on_cpu_max_slider_event(event, cx);
+            },
+        ));
 
         // Mirror the latest immutable snapshot into the view at 2 Hz. The
         // sampler thread itself polls at the configured interval.
@@ -233,6 +290,11 @@ impl Dashboard {
             spl_slider,
             sppt_slider,
             gpu_slider,
+            gpu_limit_slider,
+            gpu_lock_slider,
+            cpu_max_slider,
+            clocks,
+            windows_power,
             fan_live: None,
             _subscriptions: subscriptions,
         }
@@ -366,6 +428,33 @@ impl Dashboard {
                 sync_slider_state(state, min, max, value, window, cx);
             });
         }
+
+        let clocks = self.clocks;
+        let clock_sliders = [
+            (
+                self.gpu_limit_slider.clone(),
+                f32::from(GPU_CLOCK_MIN_MHZ),
+                f32::from(GPU_CLOCK_MAX_MHZ),
+                f32::from(clocks.gpu_limit_mhz),
+            ),
+            (
+                self.gpu_lock_slider.clone(),
+                f32::from(GPU_CLOCK_MIN_MHZ),
+                f32::from(GPU_CLOCK_MAX_MHZ),
+                f32::from(clocks.gpu_lock_mhz),
+            ),
+            (
+                self.cpu_max_slider.clone(),
+                f32::from(CPU_FREQ_MIN_MHZ),
+                f32::from(CPU_FREQ_MAX_MHZ),
+                f32::from(clocks.cpu_max_mhz),
+            ),
+        ];
+        for (entity, min, max, value) in clock_sliders {
+            entity.update(cx, |state, cx| {
+                sync_slider_state(state, min, max, value, window, cx);
+            });
+        }
     }
 
     /// Writes a fan ceiling and remembers it for the current mode.
@@ -418,6 +507,268 @@ impl Dashboard {
         Ok(level)
     }
 
+    // ------------------------------------------------------------------
+    // clocks state + handlers
+    // ------------------------------------------------------------------
+
+    fn commit_clocks(&mut self, next: ClockSettings) {
+        self.clocks = next;
+        self.settings.clocks = next;
+        let _ = self.settings.save();
+    }
+
+    fn on_gpu_limit_slider_event(&mut self, event: &SliderEvent, cx: &mut Context<Self>) {
+        match event {
+            SliderEvent::Change(SliderValue::Single(value)) => {
+                let mhz = snap_step_u16(
+                    *value,
+                    GPU_CLOCK_MIN_MHZ,
+                    GPU_CLOCK_MAX_MHZ,
+                    GPU_CLOCK_STEP_MHZ,
+                );
+                if self.clocks.gpu_limit_mhz != mhz {
+                    self.clocks.gpu_limit_mhz = mhz;
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(SliderValue::Single(value)) => {
+                let mut next = self.clocks;
+                next.gpu_limit_mhz = snap_step_u16(
+                    *value,
+                    GPU_CLOCK_MIN_MHZ,
+                    GPU_CLOCK_MAX_MHZ,
+                    GPU_CLOCK_STEP_MHZ,
+                );
+                self.finish_gpu_clock_change(next, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_gpu_lock_slider_event(&mut self, event: &SliderEvent, cx: &mut Context<Self>) {
+        match event {
+            SliderEvent::Change(SliderValue::Single(value)) => {
+                let mhz = snap_step_u16(
+                    *value,
+                    GPU_CLOCK_MIN_MHZ,
+                    GPU_CLOCK_MAX_MHZ,
+                    GPU_CLOCK_STEP_MHZ,
+                );
+                if self.clocks.gpu_lock_mhz != mhz {
+                    self.clocks.gpu_lock_mhz = mhz;
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(SliderValue::Single(value)) => {
+                let mut next = self.clocks;
+                next.gpu_lock_mhz = snap_step_u16(
+                    *value,
+                    GPU_CLOCK_MIN_MHZ,
+                    GPU_CLOCK_MAX_MHZ,
+                    GPU_CLOCK_STEP_MHZ,
+                );
+                self.finish_gpu_clock_change(next, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_gpu_clock_change(&mut self, next: ClockSettings, cx: &mut Context<Self>) {
+        if next == self.settings.clocks {
+            cx.notify();
+            return;
+        }
+        // Changing a value that is not in effect (toggle off, or shadowed by
+        // the lock) only needs to persist the preference.
+        if effective_gpu_range(&next) == effective_gpu_range(&self.settings.clocks) {
+            self.commit_clocks(next);
+            cx.notify();
+            return;
+        }
+        match self
+            .sampler
+            .set_gpu_clock(next.gpu_limit(), next.gpu_lock())
+        {
+            Ok(()) => {
+                let message = match effective_gpu_range(&next) {
+                    Some((true, lock)) => format!("已锁定显卡频率 {lock} MHz"),
+                    Some((false, limit)) => format!("显卡频率上限已设为 {limit} MHz"),
+                    None => "已解除显卡频率限制".to_string(),
+                };
+                self.commit_clocks(next);
+                self.set_notice(Notice::success(message), cx);
+            }
+            Err(err) => {
+                self.clocks = self.settings.clocks;
+                self.set_notice(Notice::error(err.to_string()), cx);
+            }
+        }
+    }
+
+    fn toggle_gpu_limit(&mut self, cx: &mut Context<Self>) {
+        let mut next = self.clocks;
+        next.gpu_limit_enabled = !self.clocks.gpu_limit_enabled;
+        self.finish_gpu_clock_change(next, cx);
+    }
+
+    fn toggle_gpu_lock(&mut self, cx: &mut Context<Self>) {
+        let mut next = self.clocks;
+        next.gpu_lock_enabled = !self.clocks.gpu_lock_enabled;
+        self.finish_gpu_clock_change(next, cx);
+    }
+
+    fn on_cpu_max_slider_event(&mut self, event: &SliderEvent, cx: &mut Context<Self>) {
+        match event {
+            SliderEvent::Change(SliderValue::Single(value)) => {
+                let mhz = snap_step_u16(
+                    *value,
+                    CPU_FREQ_MIN_MHZ,
+                    CPU_FREQ_MAX_MHZ,
+                    CPU_FREQ_STEP_MHZ,
+                );
+                if self.clocks.cpu_max_mhz != mhz {
+                    self.clocks.cpu_max_mhz = mhz;
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(SliderValue::Single(value)) => {
+                let mut next = self.clocks;
+                next.cpu_max_mhz = snap_step_u16(
+                    *value,
+                    CPU_FREQ_MIN_MHZ,
+                    CPU_FREQ_MAX_MHZ,
+                    CPU_FREQ_STEP_MHZ,
+                );
+                self.finish_cpu_max_change(next, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_cpu_max_change(&mut self, next: ClockSettings, cx: &mut Context<Self>) {
+        let before = self.settings.clocks.cpu_max();
+        let after = next.cpu_max();
+        if next.cpu_max_enabled == self.settings.clocks.cpu_max_enabled && before == after {
+            if next != self.settings.clocks {
+                self.commit_clocks(next);
+            }
+            cx.notify();
+            return;
+        }
+        match self.sampler.set_cpu_max_frequency(after) {
+            Ok(()) => {
+                let message = match after {
+                    Some(mhz) => format!("CPU 最高频率已设为 {mhz} MHz"),
+                    None => "已取消 CPU 最高频率限制".to_string(),
+                };
+                self.commit_clocks(next);
+                self.set_notice(Notice::success(message), cx);
+            }
+            Err(err) => {
+                self.clocks = self.settings.clocks;
+                self.set_notice(Notice::error(err.to_string()), cx);
+            }
+        }
+    }
+
+    fn toggle_cpu_max(&mut self, cx: &mut Context<Self>) {
+        let mut next = self.clocks;
+        next.cpu_max_enabled = !self.clocks.cpu_max_enabled;
+        self.finish_cpu_max_change(next, cx);
+    }
+
+    fn toggle_turbo(&mut self, cx: &mut Context<Self>) {
+        let disabled = !self.settings.clocks.turbo_disabled;
+        match self.sampler.set_turbo_disabled(disabled) {
+            Ok(()) => {
+                let mut next = self.settings.clocks;
+                next.turbo_disabled = disabled;
+                self.commit_clocks(next);
+                self.set_notice(
+                    Notice::success(if disabled {
+                        "已关闭睿频"
+                    } else {
+                        "已恢复睿频"
+                    }),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.clocks = self.settings.clocks;
+                self.set_notice(Notice::error(err.to_string()), cx);
+            }
+        }
+    }
+
+    fn select_power_mode(&mut self, mode: WindowsPowerMode, cx: &mut Context<Self>) {
+        if mode == self.windows_power {
+            return;
+        }
+        match self.sampler.set_windows_power_mode(mode) {
+            Ok(()) => {
+                self.windows_power = mode;
+                self.set_notice(
+                    Notice::success(format!("Windows 电源模式已设为「{}」", mode.label_zh())),
+                    cx,
+                );
+            }
+            Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
+        }
+    }
+
+    fn reset_clocks(&mut self, cx: &mut Context<Self>) {
+        let defaults = ClockSettings::default();
+        let mut next = self.settings.clocks;
+        let mut errors = Vec::new();
+
+        if effective_gpu_range(&next).is_some() {
+            match self.sampler.set_gpu_clock(None, None) {
+                Ok(()) => {
+                    next.gpu_limit_enabled = false;
+                    next.gpu_lock_enabled = false;
+                }
+                Err(err) => errors.push(err.to_string()),
+            }
+        } else {
+            next.gpu_limit_enabled = false;
+            next.gpu_lock_enabled = false;
+        }
+        next.gpu_limit_mhz = defaults.gpu_limit_mhz;
+        next.gpu_lock_mhz = defaults.gpu_lock_mhz;
+
+        if next.cpu_max_enabled {
+            match self.sampler.set_cpu_max_frequency(None) {
+                Ok(()) => next.cpu_max_enabled = false,
+                Err(err) => errors.push(err.to_string()),
+            }
+        }
+        next.cpu_max_mhz = defaults.cpu_max_mhz;
+
+        if next.turbo_disabled {
+            match self.sampler.set_turbo_disabled(false) {
+                Ok(()) => next.turbo_disabled = false,
+                Err(err) => errors.push(err.to_string()),
+            }
+        }
+
+        if self.windows_power != WindowsPowerMode::Balanced {
+            match self
+                .sampler
+                .set_windows_power_mode(WindowsPowerMode::Balanced)
+            {
+                Ok(()) => self.windows_power = WindowsPowerMode::Balanced,
+                Err(err) => errors.push(err.to_string()),
+            }
+        }
+
+        self.commit_clocks(next);
+        if errors.is_empty() {
+            self.set_notice(Notice::success("已恢复默认频率与电源设置"), cx);
+        } else {
+            self.set_notice(Notice::error(errors.join("；")), cx);
+        }
+    }
+
     fn apply_refresh_interval(&mut self, ms: u64, cx: &mut Context<Self>) {
         match self.sampler.set_refresh_interval(ms) {
             Ok(()) => {
@@ -439,6 +790,9 @@ impl Dashboard {
             .set_refresh_interval(defaults.refresh_interval_ms);
         self.settings = defaults.clone();
         self.draft = defaults.custom;
+        // Frequency controls have their own reset action and may be enforced on
+        // hardware; keep their state untouched when resetting local settings.
+        self.settings.clocks = self.clocks;
         let _ = self.settings.save();
         self.set_notice(
             Notice::success("已恢复默认设置（未向硬件写入任何参数）"),
@@ -863,6 +1217,14 @@ impl Dashboard {
                         cx,
                     ))
                     .child(self.rail_button(
+                        "rail-clocks",
+                        IconName::Gauge,
+                        "频率调节",
+                        self.page == Page::Clocks,
+                        Page::Clocks,
+                        cx,
+                    ))
+                    .child(self.rail_button(
                         "rail-settings",
                         IconName::Settings,
                         "设置",
@@ -937,11 +1299,13 @@ impl Dashboard {
                 }
             }
             Page::Custom => "温度墙、功耗与显卡时钟".to_string(),
+            Page::Clocks => "显卡锁频、CPU 频率与电源模式".to_string(),
             Page::Settings => "采样、配置与系统".to_string(),
         };
         let title = match self.page {
             Page::Overview => "概览",
             Page::Custom => "自定义调参",
+            Page::Clocks => "频率调节",
             Page::Settings => "设置",
         };
         let (power_text, power_dot) = match power.source {
@@ -1004,6 +1368,9 @@ impl Dashboard {
                 .child(self.custom_tiles(cx))
                 .child(self.custom_actions(cx))
                 .child(self.custom_summary()),
+            Page::Clocks => content
+                .child(self.clocks_row_one(cx))
+                .child(self.power_mode_card(cx)),
             Page::Settings => content
                 .child(self.settings_row_one(cx))
                 .child(self.settings_row_two()),
@@ -2030,6 +2397,299 @@ impl Dashboard {
     }
 
     // ------------------------------------------------------------------
+    // clocks page
+    // ------------------------------------------------------------------
+
+    fn clocks_row_one(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .gap(px(14.))
+            .items_stretch()
+            .child(self.gpu_clock_card(cx).flex_1())
+            .child(self.cpu_clock_card(cx).flex_1())
+    }
+
+    fn gpu_clock_card(&self, cx: &mut Context<Self>) -> Div {
+        let live = self
+            .snapshot
+            .telemetry
+            .gpu
+            .clock_mhz
+            .map(|mhz| format!("{mhz} MHz"))
+            .unwrap_or_else(|| "—".to_string());
+        let current = self.clocks;
+        let limit_toggle = toggle_switch("gpu-limit-toggle", current.gpu_limit_enabled).on_click(
+            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.toggle_gpu_limit(cx);
+            }),
+        );
+        let lock_toggle = toggle_switch("gpu-lock-toggle", current.gpu_lock_enabled).on_click(
+            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.toggle_gpu_lock(cx);
+            }),
+        );
+
+        theme::panel()
+            .min_h(px(246.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(panel_header(
+                        IconName::Monitor,
+                        "显卡频率",
+                        "GPU CLOCK",
+                        theme::accent(),
+                    ))
+                    .child(chip_with_dot(live, theme::accent(), theme::secondary())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.))
+                    .mt(px(22.))
+                    .child(self.clock_slider_control(
+                        "频率上限",
+                        current.gpu_limit_mhz.to_string(),
+                        &self.gpu_limit_slider,
+                        limit_toggle,
+                    ))
+                    .child(self.clock_slider_control(
+                        "锁定频率",
+                        current.gpu_lock_mhz.to_string(),
+                        &self.gpu_lock_slider,
+                        lock_toggle,
+                    )),
+            )
+    }
+
+    fn cpu_clock_card(&self, cx: &mut Context<Self>) -> Div {
+        let live = format!(
+            "{:.2} GHz",
+            self.snapshot.telemetry.cpu_frequency_mhz as f32 / 1000.0
+        );
+        let current = self.clocks;
+        let max_toggle = toggle_switch("cpu-max-toggle", current.cpu_max_enabled).on_click(
+            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.toggle_cpu_max(cx);
+            }),
+        );
+        let turbo_toggle = toggle_switch("turbo-toggle", current.turbo_disabled).on_click(
+            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.toggle_turbo(cx);
+            }),
+        );
+
+        theme::panel()
+            .min_h(px(246.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(panel_header(
+                        IconName::Cpu,
+                        "CPU 频率",
+                        "CPU CLOCK",
+                        theme::accent(),
+                    ))
+                    .child(chip_with_dot(live, theme::accent(), theme::secondary())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(20.))
+                    .mt(px(22.))
+                    .child(self.clock_slider_control(
+                        "最高频率",
+                        current.cpu_max_mhz.to_string(),
+                        &self.cpu_max_slider,
+                        max_toggle,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child("关闭睿频"),
+                            )
+                            .child(turbo_toggle),
+                    ),
+            )
+    }
+
+    fn clock_slider_control(
+        &self,
+        label: &'static str,
+        value_text: String,
+        slider: &Entity<SliderState>,
+        toggle: Stateful<Div>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(label),
+                    )
+                    .child(toggle),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(
+                            Slider::new(slider)
+                                .horizontal()
+                                .bg(theme::accent())
+                                .text_color(theme::text()),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .justify_end()
+                            .gap(px(4.))
+                            .w(px(92.))
+                            .child(
+                                div()
+                                    .font_family(theme::numeric_font())
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child(value_text),
+                            )
+                            .child(
+                                div()
+                                    .pb(px(2.))
+                                    .text_size(px(13.))
+                                    .text_color(theme::muted())
+                                    .child("MHz"),
+                            ),
+                    ),
+            )
+    }
+
+    fn power_mode_card(&self, cx: &mut Context<Self>) -> Div {
+        let reset = outline_action("clocks-reset", IconName::RotateCcw, "恢复默认").on_click(
+            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.reset_clocks(cx);
+            }),
+        );
+
+        theme::panel()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(panel_header(
+                        IconName::Zap,
+                        "Windows 电源模式",
+                        "POWER MODE",
+                        theme::accent(),
+                    ))
+                    .child(reset),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .mt(px(16.))
+                    .child(self.power_mode_option(WindowsPowerMode::Efficiency, "省电优先", cx))
+                    .child(self.power_mode_option(WindowsPowerMode::Balanced, "系统默认", cx))
+                    .child(self.power_mode_option(WindowsPowerMode::Performance, "性能优先", cx)),
+            )
+    }
+
+    fn power_mode_option(
+        &self,
+        mode: WindowsPowerMode,
+        hint: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = self.windows_power == mode;
+        let accent = theme::accent();
+        let base = div()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(4.))
+            .flex_1()
+            .h(px(72.))
+            .px(px(16.))
+            .bg(if selected {
+                accent.opacity(0.12)
+            } else {
+                theme::white(0.03)
+            })
+            .border_1()
+            .border_color(if selected {
+                accent.opacity(0.6)
+            } else {
+                theme::white(0.06)
+            })
+            .rounded(px(10.))
+            .id(SharedString::from(format!(
+                "power-mode-{}",
+                mode.label_zh()
+            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if selected { accent } else { theme::text() })
+                            .child(mode.label_zh()),
+                    )
+                    .child(div().size(px(8.)).rounded_full().bg(if selected {
+                        accent
+                    } else {
+                        theme::white(0.1)
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::secondary())
+                    .child(hint),
+            );
+        if selected {
+            base
+        } else {
+            base.cursor_pointer()
+                .hover(move |style| style.border_color(accent.opacity(0.5)))
+                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                    this.select_power_mode(mode, cx);
+                }))
+        }
+    }
+
+    // ------------------------------------------------------------------
     // settings page
     // ------------------------------------------------------------------
 
@@ -2626,6 +3286,52 @@ fn core_label(host: &jlc_core::HostInfo) -> String {
         Some(physical) => format!("{physical} 核 / {} 线程", host.logical_cores),
         None => format!("{} 线程", host.logical_cores),
     }
+}
+
+fn snap_step_u16(value: f32, min: u16, max: u16, step: u16) -> u16 {
+    let step_i = i32::from(step).max(1);
+    let min_i = i32::from(min);
+    let max_i = i32::from(max);
+    let clamped = (value.round() as i32).clamp(min_i, max_i);
+    let steps = ((clamped - min_i) as f32 / step_i as f32).round() as i32;
+    (min_i + steps * step_i).clamp(min_i, max_i) as u16
+}
+
+fn effective_gpu_range(settings: &ClockSettings) -> Option<(bool, u16)> {
+    if settings.gpu_lock_enabled {
+        Some((true, settings.gpu_lock_mhz))
+    } else if settings.gpu_limit_enabled {
+        Some((false, settings.gpu_limit_mhz))
+    } else {
+        None
+    }
+}
+
+fn toggle_switch(id: &'static str, on: bool) -> Stateful<Div> {
+    let base = div()
+        .flex()
+        .items_center()
+        .w(px(42.))
+        .h(px(24.))
+        .p(px(3.))
+        .rounded_full()
+        .bg(if on {
+            theme::accent()
+        } else {
+            theme::white(0.12)
+        })
+        .cursor_pointer()
+        .id(id);
+    let base = if on {
+        base.justify_end()
+    } else {
+        base.justify_start()
+    };
+    base.child(div().size(px(16.)).rounded_full().bg(if on {
+        theme::on_accent()
+    } else {
+        theme::secondary()
+    }))
 }
 
 fn sync_slider_state(

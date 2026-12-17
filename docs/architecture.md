@@ -11,14 +11,14 @@
 
 | 目录 | 职责 | 依赖 |
 |---|---|---|
-| `crates/jlc-core` | 领域模型（模式、供电、遥测）、Win32 电源 API、WMI 查询、厂商 ACPI-WMI 协议、NVML GPU 遥测 | `sysinfo`、`wmi`、`nvml-wrapper`、`windows` |
+| `crates/jlc-core` | 领域模型（模式、供电、遥测）、Win32 电源 API、WMI 查询、厂商 ACPI-WMI 协议、NVML GPU 遥测、`nvidia-smi` 显卡调频、Windows 电源方案调频 | `sysinfo`、`wmi`、`nvml-wrapper`、`windows`、`libloading` |
 | `crates/jlc-view-logic` | 模式配色与文案、单位换算/格式化等纯展示规则 | 无（可在任意平台单测） |
-| `crates/jlc-app` | 采样线程、不可变 `Snapshot`、设置持久化 | `jlc-core`、`serde` |
-| `src-gpui` | GPUI Kit 桌面外壳：Fluent 2.0 主题、图标导航栏、Bento 卡片、环形仪表、概览页风扇卡片、设置页、Toast、刷新订阅 | `gpui-kit`、`jlc-app`、`jlc-view-logic` |
+| `crates/jlc-app` | 采样线程、不可变 `Snapshot`、设置持久化、控制命令通道 | `jlc-core`、`jlc-view-logic`、`serde` |
+| `src-gpui` | GPUI Kit 桌面外壳：Fluent 2.0 主题、图标导航栏、Bento 卡片、环形仪表、概览页风扇卡片、频率调节页、设置页、Toast、刷新订阅 | `gpui-kit`、`jlc-app`、`jlc-view-logic` |
 
 ### 界面主题（v0.4）
 
-`src-gpui/src/theme.rs` 定义 Fluent Design 2.0 风格的深石板灰蓝调色板：主背景 `#13161C`、卡片 `#1C212B`（90% 不透明，透出底层极淡的环境光斑）、1px `rgba(255,255,255,0.08)` 描边、12px 圆角。强调色只有电光青 `#00E5FF` 与琥珀橙 `#FF9100`；琥珀橙仅用于狂暴模式与高温警示（CPU ≥ 90 ℃、GPU ≥ 85 ℃、错误提示）。硬件数字使用 `Bahnschrift`（无衬线等宽感数字），环形仪表来自 GPUI Kit 的 `ProgressCircle`，线性进度条为 3px 细条。界面最小可见文字为 13px，正文 13.5–14.5px，标题 15–23px。操作反馈通过 `notice_toast` 以绝对定位浮层显示在右上角，不参与布局流。
+`src-gpui/src/theme.rs` 定义 Fluent Design 2.0 风格的深石板灰蓝调色板：主背景 `#13161C`、卡片 `#1C212B`（90% 不透明，透出底层极淡的环境光斑）、1px `rgba(255,255,255,0.08)` 描边、12px 圆角。强调色只有电光青 `#00E5FF` 与琥珀橙 `#FF9100`；琥珀橙仅用于狂暴模式与高温警示（CPU ≥ 90 ℃、GPU ≥ 85 ℃、错误提示）。硬件数字使用 `Bahnschrift`（无衬线等宽感数字），环形仪表来自 GPUI Kit 的 `ProgressCircle`，线性进度条为 3px 细条。界面最小可见文字为 13px，正文 13.5–14.5px，标题 15–23px。操作反馈通过 `notice_toast` 以绝对定位浮层显示在应用底部居中，不参与布局流。
 
 `jlc-core` 不依赖任何 UI 或 `jlc-app`；`jlc-view-logic` 不依赖 OS 接口与 GPUI。改动界面不会碰到硬件代码，反之亦然。
 
@@ -71,7 +71,7 @@ v0.3 / v0.4 已开放：`SystemPerMode`（模式切换）、`CPUPower`（自定�
 
 ### 设置与采样间隔
 
-`AppSettings` 保存在 `%APPDATA%\JiaoLongControl\settings.json`，包含 `refresh_interval_ms` 与 `custom` 草稿。设置页的 0.5 / 1 / 2 秒选项通过 `Sampler::set_refresh_interval()` 发送 `Command::SetRefreshInterval`，采样线程立即更新本地的 `interval` 并继续按新间隔轮询；无需重启程序。
+`AppSettings` 保存在 `%APPDATA%\JiaoLongControl\settings.json`，包含 `refresh_interval_ms`、`custom` 草稿、每模式风扇上限 `fan` 与频率控制 `clocks`。设置页的 0.5 / 1 / 2 秒选项通过 `Sampler::set_refresh_interval()` 发送 `Command::SetRefreshInterval`，采样线程立即更新本地的 `interval` 并继续按新间隔轮询；无需重启程序。
 
 ### 自定义调参（v0.3）
 
@@ -80,6 +80,13 @@ v0.3 / v0.4 已开放：`SystemPerMode`（模式切换）、`CPUPower`（自定�
 - 退出自定义模式：`CPUPower` 写入 `0`，并通过 `KaronOC.dll` 把显卡核心时钟恢复为 100。
 - 在自定义模式下切换其他固件模式时，worker 会先执行退出自定义（含 GPU 时钟复位），再进行模式切换和读回校验。
 - 参数值持久化在 `%APPDATA%\JiaoLongControl\settings.json` 的 `custom` 字段；旧版只有 `refresh_interval_ms` 的配置也能读取（serde 默认值）。
+
+### 频率调节（v0.5）
+
+- **显卡频率（`jlc-core::gpu_tune`）**：调用 `nvidia-smi`（`CREATE_NO_WINDOW`）。上限：`-lgc 0,<max>`；锁定：`-lgc <lock>,<lock>`（锁频优先，锁定后会轮询 `--query-gpu=clocks.gr` 校验当前时钟与目标误差 ≤20 MHz，失败返回读回错误）；两者都关闭：`-rgc`。范围 400–2450 MHz，步进 50 MHz。`nvidia-smi` 报权限错误时映射为「需要管理员权限才能修改显卡频率」。保存的显卡上限 / 锁频在 `Sampler::start_with_gpu_clocks` 启动时自动重新应用（驱动锁频不跨重启）。
+- **CPU 最高频率与睿频（`jlc-core::cpu_tune`）**：不再通过 PowerShell 调 `powercfg`，而是直接调用 PowrProf：`PowerGetActiveScheme` + `PowerRead/WriteAC/DCValueIndex` + `PowerSetActiveScheme`，同时写交流与直流值并读回校验。`PROCFREQMAX`（`75b0ae3f-…`）写 1500–5400 MHz，0 表示不限制；`PERFBOOSTMODE`（`be337238-…`）写 0 关闭睿频、2 恢复。这些值保存在当前 Windows 电源方案中，天然跨重启与退出保留。
+- **Windows 电源模式**：`powercfg /overlaysetactive OVERLAY_SCHEME_MIN | overlay_scheme_none | OVERLAY_SCHEME_MAX`，读回并校验注册表 `ActiveOverlayAcPowerScheme`（最佳能效 / 平衡 / 最佳性能）。启动时读取当前值作为初始状态。
+- **命令通道**：`Command::SetGpuClock`、`SetCpuMaxFrequency`、`SetTurboDisabled`、`SetWindowsPowerMode`；UI 在成功后更新 `settings.clocks` 并保存，失败时回滚到已确认状态并弹出 Toast。拖拽滑块只预览数值，松手才写入硬件；「恢复默认」在 UI 侧逐项解除（仅对当前生效的项发送命令），部分失败时保留成功项并汇总报错。
 
 ### 显卡核心时钟（KaronOC.dll）
 
