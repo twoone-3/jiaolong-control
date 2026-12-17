@@ -33,6 +33,27 @@ impl ModeId {
     }
 }
 
+/// Allowed firmware fan-limit range for a mode (level values, not percent).
+///
+/// Performance and custom profiles allow the highest ceiling; game and office
+/// modes keep progressively lower limits, matching the original control logic.
+pub fn fan_level_range(mode: ModeId) -> (u8, u8) {
+    match mode {
+        ModeId::Performance | ModeId::Custom => (50, 58),
+        ModeId::Balance => (35, 50),
+        ModeId::Quiet => (22, 35),
+    }
+}
+
+/// Default fan level used when the firmware has not reported one yet.
+pub fn default_fan_level(mode: ModeId) -> u8 {
+    match mode {
+        ModeId::Performance | ModeId::Custom => 53,
+        ModeId::Balance => 43,
+        ModeId::Quiet => 27,
+    }
+}
+
 /// Visual and textual description of a mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModeSpec {
@@ -183,6 +204,19 @@ mod tests {
         assert_eq!(ModeId::from_vendor_raw(1), Some(ModeId::Performance));
         assert_eq!(ModeId::from_vendor_raw(2), Some(ModeId::Quiet));
         assert_eq!(ModeId::from_vendor_raw(3), None);
+    }
+
+    #[test]
+    fn fan_ranges_follow_the_current_performance_mode() {
+        assert_eq!(fan_level_range(ModeId::Performance), (50, 58));
+        assert_eq!(fan_level_range(ModeId::Balance), (35, 50));
+        assert_eq!(fan_level_range(ModeId::Quiet), (22, 35));
+        assert_eq!(fan_level_range(ModeId::Custom), (50, 58));
+        for mode in ModeId::ALL {
+            let (min, max) = fan_level_range(mode);
+            let default = default_fan_level(mode);
+            assert!(min <= default && default <= max);
+        }
     }
 
     #[test]

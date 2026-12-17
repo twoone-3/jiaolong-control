@@ -14,7 +14,7 @@
 | `crates/jlc-core` | 领域模型（模式、供电、遥测）、Win32 电源 API、WMI 查询、厂商 ACPI-WMI 协议、NVML GPU 遥测 | `sysinfo`、`wmi`、`nvml-wrapper`、`windows` |
 | `crates/jlc-view-logic` | 模式配色与文案、单位换算/格式化等纯展示规则 | 无（可在任意平台单测） |
 | `crates/jlc-app` | 采样线程、不可变 `Snapshot`、设置持久化 | `jlc-core`、`serde` |
-| `src-gpui` | GPUI Kit 桌面外壳：Fluent 2.0 主题、图标导航栏、Bento 卡片、环形仪表、刷新订阅 | `gpui-kit`、`jlc-app`、`jlc-view-logic` |
+| `src-gpui` | GPUI Kit 桌面外壳：Fluent 2.0 主题、图标导航栏、Bento 卡片、环形仪表、风扇页、设置页、Toast、刷新订阅 | `gpui-kit`、`jlc-app`、`jlc-view-logic` |
 
 ### 界面主题（v0.4）
 
@@ -65,7 +65,11 @@ GPUI 视图在 `Dashboard::new` 中启动一个 500ms 的轻量循环：只有 `
 | 22 | `CPUThermometer` | Get | `OutData[4]`：CPU 温度（℃），超出 1–125 视为无效 |
 | 23 | `CPUPower` | Get / Set | Get：`OutData[4]` 自定义状态（`0` 关闭 / `1` 开启）；Set 负载 `[sub, value]`：`0`/`1` 关闭/开启自定义模式，`2` SPL，`3` SPPT，`4` 温度墙 |
 
-v0.3 / v0.4 已开放：`SystemPerMode`（模式切换）、`CPUPower`（自定义功耗配置）与 `CPUThermometer`（只读温度）。`MaxFanSpeed` / `MaxFanSpeedSwitch` 的写入方法已在 `jlc-core::vendor::VendorWmi` 中定义，但 UI 尚未调用。
+v0.3 / v0.4 已开放：`SystemPerMode`（模式切换）、`CPUPower`（自定义功耗配置）与 `CPUThermometer`（只读温度）。v0.5 开放了风扇上限写入：先写 `MaxFanSpeedSwitch=1`，再写 `MaxFanSpeed=档位`，然后 `read_info()` 读回校验。档位范围随当前模式变化：狂飙 / 自定义 50–58、游戏 35–50、办公 22–35（纯函数 `validate_fan_change` 有单元测试覆盖）。
+
+### 设置与采样间隔
+
+`AppSettings` 保存在 `%APPDATA%\JiaoLongControl\settings.json`，包含 `refresh_interval_ms` 与 `custom` 草稿。设置页的 0.5 / 1 / 2 秒选项通过 `Sampler::set_refresh_interval()` 发送 `Command::SetRefreshInterval`，采样线程立即更新本地的 `interval` 并继续按新间隔轮询；无需重启程序。
 
 ### 自定义调参（v0.3）
 

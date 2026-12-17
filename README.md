@@ -7,6 +7,10 @@
 
 ![自定义调参](docs/images/custom-tuning.png)
 
+![风扇](docs/images/fan.png)
+
+![设置](docs/images/settings.png)
+
 ## 项目边界
 
 - **只针对机械革命 蛟龙 16 Pro**（本机：AMD Ryzen 7 7745HX / NVIDIA RTX 4060 Laptop GPU，主板识别 `Jiaolong Series MRID6`）。其他机型的传感器覆盖不在目标范围内。
@@ -16,7 +20,7 @@
 
 ## 当前状态
 
-**v0.4.0 · Fluent 2.0 Bento UI 重写**。
+**v0.5.0 · 风扇页 + 设置页**。
 
 ### 界面设计
 
@@ -24,6 +28,7 @@
 - 全局强调色只有两种：**电光青 `#00E5FF`** 与 **琥珀橙 `#FF9100`**（仅用于狂暴模式与高温警示）
 - 左侧 64px 极窄图标导航栏（概览 / 自定义调参 / 风扇 / 设置，带悬浮提示）
 - 右侧 Bento Grid：CPU / GPU / 风扇环形仪表卡片 + 性能模式 / 内存 / 存储模块 + 设备信息条
+- 图标使用 GPUI Kit `AllAssets` 的完整 Lucide 图标集
 - 硬件读数使用无衬线等宽数字字体（Bahnschrift）、极细 3px 线性进度条与环形仪表盘；克制、通透，无斜切角与厚重渐变
 - 字号整体放大：最小可见文字 13px、正文 13.5–14.5px、标题 15–23px，接近终端默认字号的可读性
 - 操作反馈使用右上角悬浮 **Toast**（6 秒自动消失），不占用页面布局、不推动卡片
@@ -45,9 +50,18 @@
   - 显卡核心时钟偏移：0–200 MHz（100 为默认；通过 `KaronOC.dll` 写入）
   - 步进按钮调整并持久化到 `%APPDATA%\JiaoLongControl\settings.json`
   - 「应用并进入自定义模式」/「应用更改」/「退出自定义模式」/「恢复默认」；退出时关闭自定义功耗并恢复默认显卡时钟
+- **风扇页**（图标导航栏「风扇」）：
+  - CPU / GPU 风扇环形转速仪表与占空估算
+  - 风扇上限步进调节 + 应用：写 `MaxFanSpeedSwitch=ON` 与 `MaxFanSpeed`（方法 20 / 21），读回校验
+  - 档位范围随当前性能模式自动校验：狂飙 / 自定义 50–58 档、游戏 35–50 档、办公 22–35 档
+  - 同样受管理员权限、交流电源、非 USB-C 供电门控
+- **设置页**（图标导航栏「设置」）：
+  - 采样刷新间隔：0.5 秒 / 1 秒 / 2 秒，**运行时立即生效**并保存
+  - 查看配置文件路径、打开配置目录、恢复默认设置（只重置本地配置，不写固件）
+  - 系统与权限信息：适配机型、版本、开机任务、固件接口、KaronOC.dll 加载状态、写入前提
 - 没有管理员权限时自动降级为“仅系统遥测”，并明确提示需要管理员权限
 
-**还没做**（见 [路线图](docs/roadmap.md)）：风扇上限/曲线写入、托盘常驻、开机自启、安装包与代码签名。
+**还没做**（见 [路线图](docs/roadmap.md)）：风扇曲线编辑、托盘常驻、开机自启的可视化开关、安装包与代码签名。
 
 ## 技术栈
 
@@ -154,4 +168,4 @@ cargo build --release -p jiaolong-control
 
 ### English summary
 
-**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.4 introduces a **Fluent Design 2.0 inspired slate + acrylic Bento UI** (icon rail + modular cards, ring gauges, tabular numerals, electric cyan `#00E5FF` with amber `#FF9100` reserved for the performance mode and high-temperature warnings) and adds NVIDIA GPU telemetry via NVML on top of firmware performance-mode switching and the custom tuning page (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`). Tray support, fan control and packaging are on the roadmap. Licensed under Apache-2.0.
+**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.5 adds a **fan page** (CPU/GPU RPM gauges and mode-aware maximum fan level writing with read-back verification) and a **settings page** (live refresh interval, config folder actions, default reset and system/permission overview) on top of the **Fluent Design 2.0 inspired slate + acrylic Bento UI**, NVIDIA GPU telemetry via NVML, firmware performance-mode switching and the custom tuning page (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`). Tray support and packaging are on the roadmap. Licensed under Apache-2.0.

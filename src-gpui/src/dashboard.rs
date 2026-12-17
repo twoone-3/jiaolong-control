@@ -57,6 +57,8 @@ impl Notice {
 enum Page {
     Overview,
     Custom,
+    Fan,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,12 +77,23 @@ pub struct Dashboard {
     page: Page,
     settings: AppSettings,
     draft: CustomValues,
+    fan_draft: Option<u8>,
 }
 
 impl Dashboard {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let settings = AppSettings::load();
         let draft = settings.custom;
+        let page = std::env::var("JLC_START_PAGE")
+            .ok()
+            .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
+                "overview" => Some(Page::Overview),
+                "custom" => Some(Page::Custom),
+                "fan" => Some(Page::Fan),
+                "settings" => Some(Page::Settings),
+                _ => None,
+            })
+            .unwrap_or(Page::Overview);
         let sampler = Sampler::start(settings.interval());
         let snapshot = sampler.latest();
 
@@ -110,9 +123,110 @@ impl Dashboard {
             snapshot,
             notice: None,
             notice_seq: 0,
-            page: Page::Overview,
+            page,
             settings,
             draft,
+            fan_draft: None,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // fan + settings state
+    // ------------------------------------------------------------------
+
+    fn fan_range(&self) -> Option<(u8, u8)> {
+        self.active_mode().map(vl::fan_level_range)
+    }
+
+    fn current_fan_level(&self) -> Option<u8> {
+        let (min, max) = self.fan_range()?;
+        let raw = self
+            .fan_draft
+            .or(self.snapshot.vendor.max_fan_level)
+            .or_else(|| self.active_mode().map(vl::default_fan_level))?;
+        Some(raw.clamp(min, max))
+    }
+
+    fn step_fan(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let Some((min, max)) = self.fan_range() else {
+            self.set_notice(
+                Notice::error("厂商 ACPI-WMI 接口不可用，请以管理员身份运行程序"),
+                cx,
+            );
+            return;
+        };
+        let current = self.current_fan_level().unwrap_or(min);
+        let next = step_u8(current, delta, min, max);
+        if next == current {
+            return;
+        }
+        self.fan_draft = Some(next);
+        cx.notify();
+    }
+
+    fn apply_fan(&mut self, cx: &mut Context<Self>) {
+        let Some(level) = self.current_fan_level() else {
+            self.set_notice(
+                Notice::error("厂商 ACPI-WMI 接口不可用，请以管理员身份运行程序"),
+                cx,
+            );
+            return;
+        };
+        match self.sampler.set_fan_level(level) {
+            Ok(()) => {
+                self.fan_draft = None;
+                self.snapshot = self.sampler.latest();
+                self.set_notice(Notice::success(format!("已将风扇上限设为 {level} 档")), cx);
+            }
+            Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
+        }
+    }
+
+    fn apply_refresh_interval(&mut self, ms: u64, cx: &mut Context<Self>) {
+        match self.sampler.set_refresh_interval(ms) {
+            Ok(()) => {
+                self.settings.refresh_interval_ms = ms;
+                let _ = self.settings.save();
+                self.set_notice(
+                    Notice::success(format!("刷新间隔已设为 {:.1} 秒", ms as f32 / 1000.0)),
+                    cx,
+                );
+            }
+            Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
+        }
+    }
+
+    fn reset_all_settings(&mut self, cx: &mut Context<Self>) {
+        let defaults = AppSettings::default();
+        let _ = self
+            .sampler
+            .set_refresh_interval(defaults.refresh_interval_ms);
+        self.settings = defaults.clone();
+        self.draft = defaults.custom;
+        self.fan_draft = None;
+        let _ = self.settings.save();
+        self.set_notice(
+            Notice::success("已恢复默认设置（未向硬件写入任何参数）"),
+            cx,
+        );
+    }
+
+    fn open_config_folder(&mut self, cx: &mut Context<Self>) {
+        let path = jlc_app::default_settings_path();
+        let folder = path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| path.clone());
+        let _ = std::fs::create_dir_all(&folder);
+        #[cfg(target_os = "windows")]
+        let result = std::process::Command::new("explorer").arg(&folder).spawn();
+        #[cfg(not(target_os = "windows"))]
+        let result: Result<std::process::Child, std::io::Error> =
+            Err(std::io::Error::other("unsupported platform"));
+        if let Err(err) = result {
+            self.set_notice(Notice::error(format!("无法打开配置目录：{err}")), cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -431,8 +545,7 @@ impl Dashboard {
                         IconName::LayoutDashboard,
                         "概览",
                         self.page == Page::Overview,
-                        Some(Page::Overview),
-                        None,
+                        Page::Overview,
                         cx,
                     ))
                     .child(self.rail_button(
@@ -440,40 +553,35 @@ impl Dashboard {
                         IconName::SlidersHorizontal,
                         "自定义调参",
                         self.page == Page::Custom,
-                        Some(Page::Custom),
-                        None,
+                        Page::Custom,
                         cx,
                     ))
                     .child(self.rail_button(
                         "rail-fan",
                         IconName::Fan,
-                        "风扇曲线",
-                        false,
-                        None,
-                        Some("风扇曲线将在后续版本接入"),
+                        "风扇",
+                        self.page == Page::Fan,
+                        Page::Fan,
                         cx,
                     ))
                     .child(self.rail_button(
                         "rail-settings",
                         IconName::Settings,
                         "设置",
-                        false,
-                        None,
-                        Some("设置页将在后续版本接入"),
+                        self.page == Page::Settings,
+                        Page::Settings,
                         cx,
                     )),
             )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn rail_button(
         &self,
         id: &'static str,
         icon: IconName,
         label: &'static str,
         active: bool,
-        target: Option<Page>,
-        notice: Option<&'static str>,
+        target: Page,
         cx: &mut Context<Self>,
     ) -> Div {
         let tint = if active {
@@ -491,21 +599,15 @@ impl Dashboard {
                     .with_size(Size::Size(px(21.)))
                     .text_color(tint),
             );
-        let inner = match (target, notice) {
-            (Some(page), _) if !active => {
-                inner.on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                    if this.page != page {
-                        this.page = page;
-                        cx.notify();
-                    }
-                }))
-            }
-            (None, Some(message)) => {
-                inner.on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
-                    this.set_notice(Notice::info(message), cx);
-                }))
-            }
-            _ => inner,
+        let inner = if active {
+            inner
+        } else {
+            inner.on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                if this.page != target {
+                    this.page = target;
+                    cx.notify();
+                }
+            }))
         };
         let wrap = div()
             .flex()
@@ -537,10 +639,14 @@ impl Dashboard {
                 }
             }
             Page::Custom => "CPU 温度墙 · 功耗墙 · 显卡核心时钟".to_string(),
+            Page::Fan => "实时转速与模式风扇上限".to_string(),
+            Page::Settings => "采样频率、配置文件与系统信息".to_string(),
         };
         let title = match self.page {
             Page::Overview => "概览",
             Page::Custom => "自定义调参",
+            Page::Fan => "风扇",
+            Page::Settings => "设置",
         };
         let (power_text, power_dot) = match power.source {
             PowerSource::Ac => (
@@ -605,6 +711,16 @@ impl Dashboard {
                     .child(tiles)
                     .child(actions)
                     .child(self.custom_summary())
+            }
+            Page::Fan => {
+                let top = self.fan_page_top();
+                let control = self.fan_page_control(cx);
+                content.child(top).child(control)
+            }
+            Page::Settings => {
+                let row1 = self.settings_row_one(cx);
+                let row2 = self.settings_row_two();
+                content.child(row1).child(row2)
             }
         }
     }
@@ -1217,7 +1333,10 @@ impl Dashboard {
                 .child(v_divider())
                 .child(device_item("供电", format!("{power}{adapter}")))
                 .child(v_divider())
-                .child(device_item("版本", "JiaoLong Control v0.4.0".to_string())),
+                .child(device_item(
+                    "版本",
+                    format!("JiaoLong Control v{}", env!("CARGO_PKG_VERSION")),
+                )),
         )
     }
 
@@ -1685,6 +1804,575 @@ impl Dashboard {
             .child(control_card)
             .child(notes_card)
     }
+
+    // ------------------------------------------------------------------
+    // fan page
+    // ------------------------------------------------------------------
+
+    fn fan_page_top(&self) -> Div {
+        let v = &self.snapshot.vendor;
+        let range = self.fan_range();
+        let mode = self.active_mode();
+        let (mode_label, mode_color) = match mode {
+            Some(id) => (vl::mode_spec(id).title_zh.to_string(), mode_color(id)),
+            None => ("固件未连接".to_string(), theme::muted()),
+        };
+
+        let status = theme::panel()
+            .w(px(330.))
+            .flex_shrink_0()
+            .min_h(px(268.))
+            .child(panel_header(
+                IconName::Gauge,
+                "当前模式",
+                "MODE",
+                theme::accent(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .mt(px(20.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .child(div().size(px(8.)).rounded_full().bg(mode_color))
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(mode_color)
+                                    .child(mode_label),
+                            ),
+                    )
+                    .child(metric_row(
+                        "允许档位",
+                        range
+                            .map(|(min, max)| format!("{min}–{max} 档"))
+                            .unwrap_or_else(|| "—".to_string()),
+                    ))
+                    .child(metric_row(
+                        "固件上限",
+                        v.max_fan_level
+                            .map(|level| format!("{level} 档"))
+                            .unwrap_or_else(|| "—".to_string()),
+                    ))
+                    .child(metric_row(
+                        "接口状态",
+                        if v.available {
+                            "ACPI-WMI 已连接".to_string()
+                        } else {
+                            self.vendor_label()
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(theme::muted())
+                            .child("档位范围随性能模式变化"),
+                    ),
+            );
+
+        div()
+            .flex()
+            .gap(px(14.))
+            .items_stretch()
+            .child(self.fan_sensor_card("fan-page-cpu", "CPU 风扇", "CPU FAN", v.cpu_fan_rpm))
+            .child(self.fan_sensor_card("fan-page-gpu", "GPU 风扇", "GPU FAN", v.gpu_fan_rpm))
+            .child(status)
+    }
+
+    fn fan_sensor_card(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        kicker: &'static str,
+        rpm: Option<u16>,
+    ) -> Div {
+        let percent = rpm.map(|value| (value as f32 / 60.0).clamp(0.0, 100.0));
+
+        theme::panel()
+            .flex_1()
+            .min_h(px(268.))
+            .child(panel_header(IconName::Wind, title, kicker, theme::accent()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(24.))
+                    .mt(px(20.))
+                    .child(ring_gauge(
+                        id,
+                        percent,
+                        theme::accent(),
+                        rpm.map(|value| value.to_string())
+                            .unwrap_or_else(|| "—".to_string()),
+                        "RPM",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(metric_block(
+                                "占空估算",
+                                percent
+                                    .map(|value| format!("{value:.0}"))
+                                    .unwrap_or_else(|| "—".to_string()),
+                                "%",
+                                theme::text(),
+                            ))
+                            .child(thin_bar(percent.unwrap_or(0.0) / 100.0, theme::accent()))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .text_color(theme::secondary())
+                                    .child(if self.snapshot.vendor.available {
+                                        "每 3 秒从固件刷新"
+                                    } else {
+                                        "需要管理员权限"
+                                    }),
+                            ),
+                    ),
+            )
+    }
+
+    fn fan_page_control(&self, cx: &mut Context<Self>) -> Div {
+        let range = self.fan_range();
+        let current = self.current_fan_level();
+        let firmware = self.snapshot.vendor.max_fan_level;
+        let (min, max) = range.unwrap_or((22, 58));
+        let fraction = current
+            .map(|value| {
+                if max > min {
+                    (value.saturating_sub(min)) as f32 / (max - min) as f32
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+
+        let apply = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(7.))
+            .h(px(42.))
+            .px(px(20.))
+            .bg(theme::accent())
+            .rounded(px(theme::radius_small()))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::accent().opacity(0.84)))
+            .id("fan-apply")
+            .child(
+                Icon::new(IconName::Fan)
+                    .with_size(Size::Size(px(16.)))
+                    .text_color(theme::on_accent()),
+            )
+            .child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::on_accent())
+                    .child("应用风扇上限"),
+            )
+            .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.apply_fan(cx);
+            }));
+
+        theme::panel()
+            .min_h(px(338.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(panel_header(
+                        IconName::Gauge,
+                        "风扇上限",
+                        "MAX FAN LEVEL",
+                        theme::accent(),
+                    ))
+                    .child(chip_with_dot(
+                        match firmware {
+                            Some(level) => format!("固件当前 {level} 档"),
+                            None => "固件上限 —".to_string(),
+                        },
+                        theme::accent(),
+                        theme::secondary(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(28.))
+                    .mt(px(22.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family(theme::numeric_font())
+                                    .text_size(px(56.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if current.is_some() {
+                                        theme::text()
+                                    } else {
+                                        theme::muted()
+                                    })
+                                    .child(
+                                        current
+                                            .map(|value| value.to_string())
+                                            .unwrap_or_else(|| "—".to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pb(px(9.))
+                                    .text_size(px(16.))
+                                    .text_color(theme::secondary())
+                                    .child("档"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(self.fan_step_button("minus", -1, cx))
+                            .child(self.fan_step_button("plus", 1, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(thin_bar(fraction, theme::accent()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .text_color(theme::secondary())
+                                            .child(if range.is_some() {
+                                                format!("当前模式下允许 {min}–{max} 档")
+                                            } else {
+                                                "连接固件后显示允许范围".to_string()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(theme::muted())
+                                            .child(format!("范围 {min}–{max} 档")),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .mt(px(24.))
+                    .child(apply)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.5))
+                            .text_color(theme::muted())
+                            .child("写入后启用最大风扇上限（MaxFanSpeedSwitch=ON）并读回校验；范围随性能模式变化：狂飙 / 自定义 50–58 · 游戏 35–50 · 办公 22–35。"),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(16.))
+                    .text_size(px(13.))
+                    .text_color(theme::muted())
+                    .child("需要管理员权限、交流电源与非 USB-C 供电；切换性能模式后请按新模式重新确认上限。"),
+            )
+    }
+
+    fn fan_step_button(
+        &self,
+        kind: &'static str,
+        delta: i32,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let icon = if delta < 0 {
+            IconName::Minus
+        } else {
+            IconName::Plus
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(40.))
+            .bg(theme::white(0.04))
+            .border_1()
+            .border_color(theme::white(0.08))
+            .rounded(px(10.))
+            .cursor_pointer()
+            .hover(|style| style.border_color(theme::accent().opacity(0.7)))
+            .child(
+                Icon::new(icon)
+                    .with_size(Size::Size(px(17.)))
+                    .text_color(theme::secondary()),
+            )
+            .id(SharedString::from(format!("fan-step-{kind}")))
+            .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                this.step_fan(delta, cx);
+            }))
+    }
+
+    // ------------------------------------------------------------------
+    // settings page
+    // ------------------------------------------------------------------
+
+    fn settings_row_one(&self, cx: &mut Context<Self>) -> Div {
+        let interval = theme::panel()
+            .flex_1()
+            .min_h(px(318.))
+            .child(panel_header(
+                IconName::RefreshCw,
+                "刷新频率",
+                "REFRESH",
+                theme::accent(),
+            ))
+            .child(
+                div()
+                    .mt(px(10.))
+                    .text_size(px(13.5))
+                    .text_color(theme::secondary())
+                    .child("遥测与界面读数的更新间隔，修改后立即生效并保存到本地配置。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .mt(px(20.))
+                    .child(self.interval_option(500, "0.5 秒", "更灵敏 · 占用略高", cx))
+                    .child(self.interval_option(1000, "1 秒", "推荐平衡", cx))
+                    .child(self.interval_option(2000, "2 秒", "更安静 · 低占用", cx)),
+            )
+            .child(
+                div()
+                    .mt(px(16.))
+                    .text_size(px(13.))
+                    .text_color(theme::muted())
+                    .child(format!(
+                        "当前：{:.1} 秒 · 命令行环境变量 RUST_LOG 可开启调试日志",
+                        self.settings.refresh_interval_ms as f32 / 1000.0
+                    )),
+            );
+
+        let config_path = jlc_app::default_settings_path();
+        let open = outline_action("settings-open", IconName::FolderOpen, "打开配置目录").on_click(
+            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.open_config_folder(cx);
+            }),
+        );
+        let reset = outline_action("settings-reset", IconName::RotateCcw, "恢复默认设置").on_click(
+            cx.listener(|this, _event: &ClickEvent, _window, cx| {
+                this.reset_all_settings(cx);
+            }),
+        );
+
+        let config = theme::panel()
+            .flex_1()
+            .min_h(px(318.))
+            .child(panel_header(
+                IconName::FileCog,
+                "配置文件",
+                "CONFIG",
+                theme::accent(),
+            ))
+            .child(
+                div()
+                    .mt(px(16.))
+                    .px(px(14.))
+                    .py(px(12.))
+                    .bg(theme::white(0.035))
+                    .border_1()
+                    .border_color(theme::white(0.07))
+                    .rounded(px(10.))
+                    .child(
+                        div()
+                            .font_family(theme::numeric_font())
+                            .text_size(px(13.5))
+                            .text_color(theme::secondary())
+                            .child(config_path.display().to_string()),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(16.))
+                    .text_size(px(13.5))
+                    .text_color(theme::secondary())
+                    .child("保存自定义调参草稿与刷新间隔。恢复默认设置只重置本地配置，不会向固件写入任何参数。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .mt(px(18.))
+                    .child(open)
+                    .child(reset),
+            );
+
+        div()
+            .flex()
+            .gap(px(14.))
+            .items_stretch()
+            .child(interval)
+            .child(config)
+    }
+
+    fn interval_option(
+        &self,
+        ms: u64,
+        label: &'static str,
+        hint: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = self.settings.refresh_interval_ms == ms;
+        let accent = theme::accent();
+        let base = div()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .flex_1()
+            .h(px(104.))
+            .p(px(16.))
+            .bg(if selected {
+                accent.opacity(0.12)
+            } else {
+                theme::white(0.03)
+            })
+            .border_1()
+            .border_color(if selected {
+                accent.opacity(0.6)
+            } else {
+                theme::white(0.06)
+            })
+            .rounded(px(10.))
+            .id(SharedString::from(format!("interval-{ms}")))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_family(theme::numeric_font())
+                            .text_size(px(21.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if selected { accent } else { theme::text() })
+                            .child(label),
+                    )
+                    .child(div().size(px(8.)).rounded_full().bg(if selected {
+                        accent
+                    } else {
+                        theme::white(0.1)
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme::secondary())
+                    .child(hint),
+            );
+        if selected {
+            base
+        } else {
+            base.cursor_pointer()
+                .hover(move |style| style.border_color(accent.opacity(0.5)))
+                .on_click(cx.listener(move |this, _event: &ClickEvent, _window, cx| {
+                    this.apply_refresh_interval(ms, cx);
+                }))
+        }
+    }
+
+    fn settings_row_two(&self) -> Div {
+        let vendor_value = self.vendor_label();
+        let gpu_driver = if self.snapshot.gpu_clock_available {
+            "KaronOC.dll 已加载"
+        } else {
+            "KaronOC.dll 未找到"
+        };
+
+        theme::panel()
+            .min_h(px(338.))
+            .child(panel_header(
+                IconName::Info,
+                "系统与权限",
+                "SYSTEM & PERMISSIONS",
+                theme::accent(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(22.))
+                    .mt(px(20.))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(24.))
+                            .child(
+                                info_cell("适配机型", "机械革命 蛟龙 16 Pro".to_string())
+                                    .flex_1(),
+                            )
+                            .child(
+                                info_cell(
+                                    "应用版本",
+                                    format!("JiaoLong Control v{}", env!("CARGO_PKG_VERSION")),
+                                )
+                                .flex_1(),
+                            )
+                            .child(info_cell("开机自启", "计划任务「蛟龙」".to_string()).flex_1()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(24.))
+                            .child(info_cell("固件接口", vendor_value).flex_1())
+                            .child(info_cell("显卡时钟驱动", gpu_driver.to_string()).flex_1())
+                            .child(
+                                info_cell("硬件写入前提", "管理员权限 + 交流电源".to_string())
+                                    .flex_1(),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(22.))
+                    .px(px(16.))
+                    .py(px(14.))
+                    .bg(theme::white(0.03))
+                    .border_1()
+                    .border_color(theme::white(0.06))
+                    .rounded(px(10.))
+                    .text_size(px(13.))
+                    .text_color(theme::secondary())
+                    .child("遥测来自 sysinfo、NVIDIA NVML 与厂商 ACPI-WMI。写入前会检查管理员权限、电源适配器与供电类型，并在写入后读回校验；退出自定义模式或切换模式时会恢复默认显卡时钟。"),
+            )
+    }
 }
 
 impl Render for Dashboard {
@@ -1790,6 +2478,54 @@ fn panel_header(icon: IconName, title: &'static str, kicker: &'static str, color
                 .text_color(theme::muted())
                 .ml(px(2.))
                 .child(kicker),
+        )
+}
+
+fn outline_action(id: &'static str, icon: IconName, label: &'static str) -> Stateful<Div> {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .h(px(42.))
+        .px(px(18.))
+        .bg(theme::white(0.04))
+        .border_1()
+        .border_color(theme::white(0.08))
+        .rounded(px(theme::radius_small()))
+        .cursor_pointer()
+        .hover(|style| style.border_color(theme::accent().opacity(0.7)))
+        .id(id)
+        .child(
+            Icon::new(icon)
+                .with_size(Size::Size(px(16.)))
+                .text_color(theme::secondary()),
+        )
+        .child(
+            div()
+                .text_size(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .child(label),
+        )
+}
+
+fn info_cell(label: &'static str, value: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(theme::muted())
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(15.))
+                .text_color(theme::text())
+                .child(value),
         )
 }
 

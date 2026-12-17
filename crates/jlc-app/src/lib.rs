@@ -67,6 +67,9 @@ pub struct Snapshot {
     pub host: HostInfo,
     pub telemetry: Telemetry,
     pub vendor: VendorInfo,
+    /// True when `KaronOC.dll` was found and loaded for the GPU clock offset.
+    #[serde(default)]
+    pub gpu_clock_available: bool,
     pub sampled_at_unix_ms: u64,
 }
 
@@ -98,6 +101,8 @@ pub enum ControlError {
     TypeCPower,
     #[error("参数超出允许范围：{0}")]
     InvalidParameter(String),
+    #[error("当前固件模式未知，无法校验风扇上限")]
+    CurrentModeUnknown,
     #[error("显卡核心时钟不可用：{0}")]
     GpuClock(String),
     #[error("固件未接受设置：{0}")]
@@ -130,6 +135,48 @@ fn validate_mode_change(
 }
 
 /// Pure validation for the custom profile values.
+/// Allowed fan-limit range for the current firmware mode.
+fn fan_range_for(mode: Option<SystemMode>, custom: bool) -> Option<(u8, u8)> {
+    if custom {
+        return Some((50, 58));
+    }
+    match mode {
+        Some(SystemMode::Performance) => Some((50, 58)),
+        Some(SystemMode::Balance) => Some((35, 50)),
+        Some(SystemMode::Quiet) => Some((22, 35)),
+        None => None,
+    }
+}
+
+/// Pure safety gate for fan-limit writes.
+fn validate_fan_change(
+    vendor_available: bool,
+    source: PowerSource,
+    ac_type: Option<AcType>,
+    mode: Option<SystemMode>,
+    custom: bool,
+    level: u8,
+) -> Result<(), ControlError> {
+    if !vendor_available {
+        return Err(ControlError::VendorUnavailable);
+    }
+    match source {
+        PowerSource::Ac => {}
+        PowerSource::Battery => return Err(ControlError::BatteryOnly),
+        PowerSource::Unknown => return Err(ControlError::PowerUnknown),
+    }
+    if ac_type == Some(AcType::TypeC) {
+        return Err(ControlError::TypeCPower);
+    }
+    let (min, max) = fan_range_for(mode, custom).ok_or(ControlError::CurrentModeUnknown)?;
+    if !(min..=max).contains(&level) {
+        return Err(ControlError::InvalidParameter(format!(
+            "当前模式下风扇上限需在 {min}–{max} 档之间（当前 {level} 档）"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_custom_values(cpu_brand: &str, values: CustomValues) -> Result<(), ControlError> {
     if !(TEMP_WALL_MIN..=TEMP_WALL_MAX).contains(&values.temp_wall) {
         return Err(ControlError::InvalidParameter(format!(
@@ -231,6 +278,47 @@ fn apply_system_mode(
         return Err(ControlError::Rejected(
             "固件仍报告自定义模式处于开启状态".into(),
         ));
+    }
+    Ok(())
+}
+
+fn apply_fan_level(
+    level: u8,
+    vendor: &Option<VendorWmi>,
+    vendor_info: &mut VendorInfo,
+) -> Result<(), ControlError> {
+    let custom = vendor_info.custom_mode == Some(true);
+    validate_fan_change(
+        vendor_info.available,
+        power::power_status().source,
+        vendor_info.ac_type,
+        vendor_info.mode,
+        custom,
+        level,
+    )?;
+    let connection = vendor.as_ref().ok_or(ControlError::VendorUnavailable)?;
+
+    connection
+        .set_max_fan_switch(true)
+        .map_err(map_vendor_error)?;
+    connection
+        .set_max_fan_level(level)
+        .map_err(map_vendor_error)?;
+
+    let info = connection.read_info();
+    let actual = info.max_fan_level;
+    let available = info.available;
+    *vendor_info = info;
+    if !available {
+        return Err(ControlError::VendorUnavailable);
+    }
+    if actual != Some(level) {
+        return Err(ControlError::Rejected(format!(
+            "读回的风扇上限为 {}",
+            actual
+                .map(|v| format!("{v} 档"))
+                .unwrap_or_else(|| "未知".to_string())
+        )));
     }
     Ok(())
 }
@@ -367,6 +455,14 @@ enum Command {
     LeaveCustom {
         reply: SyncSender<Result<(), ControlError>>,
     },
+    SetFanLevel {
+        level: u8,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
+    SetRefreshInterval {
+        interval_ms: u64,
+        reply: SyncSender<Result<(), ControlError>>,
+    },
 }
 
 /// Background sampler and control worker.
@@ -440,6 +536,17 @@ impl Sampler {
     pub fn leave_custom(&self) -> Result<(), ControlError> {
         self.send(|reply| Command::LeaveCustom { reply })
     }
+
+    /// Enables manual fan control and writes the maximum fan level (mode range
+    /// is validated by the worker and read back from the firmware).
+    pub fn set_fan_level(&self, level: u8) -> Result<(), ControlError> {
+        self.send(|reply| Command::SetFanLevel { level, reply })
+    }
+
+    /// Changes the sampling interval at runtime (250–10 000 ms).
+    pub fn set_refresh_interval(&self, interval_ms: u64) -> Result<(), ControlError> {
+        self.send(|reply| Command::SetRefreshInterval { interval_ms, reply })
+    }
 }
 
 impl Drop for Sampler {
@@ -454,7 +561,7 @@ impl Drop for Sampler {
 fn run_sampler(
     latest: Arc<RwLock<Arc<Snapshot>>>,
     stop: Arc<AtomicBool>,
-    interval: Duration,
+    mut interval: Duration,
     commands: Receiver<Command>,
 ) {
     let mut system = SystemSampler::new();
@@ -488,6 +595,7 @@ fn run_sampler(
                 &gpu_clock,
                 &latest,
                 &mut last_vendor_poll,
+                &mut interval,
             );
         }
 
@@ -503,6 +611,7 @@ fn run_sampler(
             host: host.clone(),
             telemetry: system.sample(),
             vendor: vendor_info.clone(),
+            gpu_clock_available: gpu_clock.is_some(),
             sampled_at_unix_ms: unix_ms_now(),
         };
         if let Ok(mut guard) = latest.write() {
@@ -526,6 +635,7 @@ fn run_sampler(
                     &gpu_clock,
                     &latest,
                     &mut last_vendor_poll,
+                    &mut interval,
                 ),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -536,6 +646,7 @@ fn run_sampler(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_command(
     command: Command,
     cpu_brand: &str,
@@ -544,6 +655,7 @@ fn handle_command(
     gpu_clock: &Option<GpuClock>,
     latest: &Arc<RwLock<Arc<Snapshot>>>,
     last_vendor_poll: &mut Instant,
+    interval: &mut Duration,
 ) {
     match command {
         Command::SetSystemMode { mode, reply } => {
@@ -561,6 +673,14 @@ fn handle_command(
         Command::LeaveCustom { reply } => {
             let result = leave_custom_internal(vendor, vendor_info, gpu_clock);
             finish_command(result, vendor_info, latest, last_vendor_poll, reply);
+        }
+        Command::SetFanLevel { level, reply } => {
+            let result = apply_fan_level(level, vendor, vendor_info);
+            finish_command(result, vendor_info, latest, last_vendor_poll, reply);
+        }
+        Command::SetRefreshInterval { interval_ms, reply } => {
+            *interval = Duration::from_millis(interval_ms.clamp(250, 10_000));
+            finish_command(Ok(()), vendor_info, latest, last_vendor_poll, reply);
         }
     }
 }
@@ -759,6 +879,72 @@ mod tests {
             validate_custom_values(r7, bad),
             Err(ControlError::InvalidParameter(_))
         ));
+    }
+
+    #[test]
+    fn fan_limit_requires_admin_ac_and_mode_specific_range() {
+        let ac = PowerSource::Ac;
+        let jack = Some(AcType::CircularJack);
+        assert_eq!(
+            validate_fan_change(false, ac, jack, Some(SystemMode::Balance), false, 40),
+            Err(ControlError::VendorUnavailable)
+        );
+        assert_eq!(
+            validate_fan_change(
+                true,
+                PowerSource::Battery,
+                jack,
+                Some(SystemMode::Balance),
+                false,
+                40
+            ),
+            Err(ControlError::BatteryOnly)
+        );
+        assert_eq!(
+            validate_fan_change(
+                true,
+                ac,
+                Some(AcType::TypeC),
+                Some(SystemMode::Balance),
+                false,
+                40
+            ),
+            Err(ControlError::TypeCPower)
+        );
+        assert_eq!(
+            validate_fan_change(true, ac, jack, None, false, 40),
+            Err(ControlError::CurrentModeUnknown)
+        );
+
+        // Performance: 50-58, Balance: 35-50, Quiet: 22-35, Custom: 50-58.
+        assert_eq!(
+            validate_fan_change(true, ac, jack, Some(SystemMode::Performance), false, 50),
+            Ok(())
+        );
+        assert_eq!(
+            validate_fan_change(true, ac, jack, Some(SystemMode::Performance), false, 49),
+            Err(ControlError::InvalidParameter(
+                "当前模式下风扇上限需在 50–58 档之间（当前 49 档）".to_string()
+            ))
+        );
+        assert_eq!(
+            validate_fan_change(true, ac, jack, Some(SystemMode::Balance), false, 50),
+            Ok(())
+        );
+        assert_eq!(
+            validate_fan_change(true, ac, jack, Some(SystemMode::Quiet), false, 22),
+            Ok(())
+        );
+        assert_eq!(
+            validate_fan_change(true, ac, jack, Some(SystemMode::Quiet), false, 36),
+            Err(ControlError::InvalidParameter(
+                "当前模式下风扇上限需在 22–35 档之间（当前 36 档）".to_string()
+            ))
+        );
+        assert_eq!(
+            validate_fan_change(true, ac, jack, Some(SystemMode::Quiet), true, 55),
+            Ok(())
+        );
     }
 
     #[test]
