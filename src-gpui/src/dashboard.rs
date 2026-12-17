@@ -127,7 +127,10 @@ impl Dashboard {
                         let title = vl::mode_spec(id).title_zh;
                         match this.sync_saved_fan(id) {
                             Ok(level) => this.set_notice(
-                                Notice::success(format!("已切换到{title} · 转速上限 {level}%")),
+                                Notice::success(format!(
+                                    "已切换到{title} · 转速上限 {} RPM",
+                                    vl::fan_level_rpm(level)
+                                )),
                                 cx,
                             ),
                             Err(err) => this.set_notice(
@@ -198,7 +201,10 @@ impl Dashboard {
                 self.snapshot = self.sampler.latest();
                 let title = vl::mode_spec(id).title_zh;
                 self.set_notice(
-                    Notice::success(format!("{title}转速上限已设为 {level}%")),
+                    Notice::success(format!(
+                        "{title}转速上限已设为 {} RPM",
+                        vl::fan_level_rpm(level)
+                    )),
                     cx,
                 );
             }
@@ -337,7 +343,10 @@ impl Dashboard {
                 self.snapshot = self.sampler.latest();
                 match self.sync_saved_fan(id) {
                     Ok(level) => self.set_notice(
-                        Notice::success(format!("已切换到{title} · 转速上限 {level}%")),
+                        Notice::success(format!(
+                            "已切换到{title} · 转速上限 {} RPM",
+                            vl::fan_level_rpm(level)
+                        )),
                         cx,
                     ),
                     Err(err) => self.set_notice(
@@ -495,7 +504,10 @@ impl Dashboard {
                 } else {
                     match self.sync_saved_fan(ModeId::Custom) {
                         Ok(level) => self.set_notice(
-                            Notice::success(format!("已进入自定义模式 · 转速上限 {level}%")),
+                            Notice::success(format!(
+                                "已进入自定义模式 · 转速上限 {} RPM",
+                                vl::fan_level_rpm(level)
+                            )),
                             cx,
                         ),
                         Err(err) => self.set_notice(
@@ -515,7 +527,10 @@ impl Dashboard {
                 self.snapshot = self.sampler.latest();
                 match self.active_mode().map(|id| self.sync_saved_fan(id)) {
                     Some(Ok(level)) => self.set_notice(
-                        Notice::success(format!("已退出自定义模式 · 转速上限 {level}%")),
+                        Notice::success(format!(
+                            "已退出自定义模式 · 转速上限 {} RPM",
+                            vl::fan_level_rpm(level)
+                        )),
                         cx,
                     ),
                     Some(Err(err)) => self.set_notice(
@@ -1056,7 +1071,7 @@ impl Dashboard {
             .unwrap_or_else(|| "—".to_string());
         let max_fan = v
             .max_fan_level
-            .map(|level| format!("{level}%"))
+            .map(|level| format!("{} RPM", vl::fan_level_rpm(level)))
             .unwrap_or_else(|| "—".to_string());
 
         theme::panel()
@@ -1947,13 +1962,15 @@ impl Dashboard {
                     .child(metric_row(
                         "允许范围",
                         range
-                            .map(|(min, max)| format!("{min}–{max}%"))
+                            .map(|(min, max)| {
+                                format!("{}–{} RPM", vl::fan_level_rpm(min), vl::fan_level_rpm(max))
+                            })
                             .unwrap_or_else(|| "—".to_string()),
                     ))
                     .child(metric_row(
                         "当前上限",
                         self.current_fan_level()
-                            .map(|level| format!("{level}%"))
+                            .map(|level| format!("{} RPM", vl::fan_level_rpm(level)))
                             .unwrap_or_else(|| "—".to_string()),
                     ))
                     .child(metric_row(
@@ -2072,7 +2089,9 @@ impl Dashboard {
                     ))
                     .child(chip_with_dot(
                         match current {
-                            Some(level) => format!("当前 {level}%"),
+                            Some(level) => {
+                                format!("当前 {} RPM", vl::fan_level_rpm(level))
+                            }
                             None => "当前上限 —".to_string(),
                         },
                         theme::accent(),
@@ -2102,16 +2121,17 @@ impl Dashboard {
                                     })
                                     .child(
                                         current
-                                            .map(|value| value.to_string())
+                                            .map(|value| vl::fan_level_rpm(value).to_string())
                                             .unwrap_or_else(|| "—".to_string()),
                                     ),
                             )
                             .child(
                                 div()
-                                    .pb(px(9.))
-                                    .text_size(px(20.))
+                                    .pb(px(10.))
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme::secondary())
-                                    .child("%"),
+                                    .child("RPM"),
                             ),
                     )
                     .child(
@@ -2140,7 +2160,11 @@ impl Dashboard {
                                             .text_size(px(13.5))
                                             .text_color(theme::secondary())
                                             .child(if range.is_some() {
-                                                format!("当前模式允许 {min}–{max}% 风扇转速上限")
+                                                format!(
+                                                    "当前模式允许 {}–{} RPM 风扇转速上限",
+                                                    vl::fan_level_rpm(min),
+                                                    vl::fan_level_rpm(max)
+                                                )
                                             } else {
                                                 "连接固件后显示允许范围".to_string()
                                             }),
@@ -2149,7 +2173,7 @@ impl Dashboard {
                                         div()
                                             .text_size(px(13.))
                                             .text_color(theme::muted())
-                                            .child("点击 − / + 立即生效"),
+                                            .child("点击 − / + 每次调整 100 RPM"),
                                     ),
                             ),
                     ),
@@ -2174,7 +2198,7 @@ impl Dashboard {
                     .mt(px(16.))
                     .text_size(px(13.))
                     .text_color(theme::muted())
-                    .child("可调范围：狂飙 / 自定义 50–58% · 游戏 35–50% · 办公 22–35%。需要管理员权限、交流电源与非 USB-C 供电。"),
+                    .child("可调范围：狂飙 / 自定义 5000–5800 RPM · 游戏 3500–5000 RPM · 办公 2200–3500 RPM（每步 100 RPM）。需要管理员权限、交流电源与非 USB-C 供电。"),
             )
     }
 

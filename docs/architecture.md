@@ -61,13 +61,13 @@ GPUI 视图在 `Dashboard::new` 中启动一个 500ms 的轻量循环：只有 `
 | 8 | `SystemPerMode` | Get / Set | `OutData[4]` / 负载 `[mode]`：`0` 游戏 / `1` 狂飙 / `2` 办公 |
 | 13 | `CPUGPUFanSpeed` | Get | 偏移 `4–5` 为 CPU RPM（小端 u16），偏移 `6–7` 为 GPU RPM；`0xFFFF` 表示无数据 |
 | 19 | `SystemAcType` | Get | `OutData[4]`：`1` USB-C / `2` 圆口 |
-| 21 | `MaxFanSpeed` | Get / Set | `OutData[4]`：最高风扇转速百分比（如 35 表示 35%） |
+| 21 | `MaxFanSpeed` | Get / Set | `OutData[4]`：最高风扇转速（固件单位 100 RPM，如 35 表示 3500 RPM，与旧版界面 `MaxFanSpeed + "00"` 一致） |
 | 22 | `CPUThermometer` | Get | `OutData[4]`：CPU 温度（℃），超出 1–125 视为无效 |
 | 23 | `CPUPower` | Get / Set | Get：`OutData[4]` 自定义状态（`0` 关闭 / `1` 开启）；Set 负载 `[sub, value]`：`0`/`1` 关闭/开启自定义模式，`2` SPL，`3` SPPT，`4` 温度墙 |
 
-v0.3 / v0.4 已开放：`SystemPerMode`（模式切换）、`CPUPower`（自定义功耗配置）与 `CPUThermometer`（只读温度）。v0.5 开放了风扇转速上限写入：先写 `MaxFanSpeedSwitch=1`，再写 `MaxFanSpeed=百分比`，然后 `read_info()` 读回校验。数值范围随当前模式变化：狂飙 / 自定义 50–58%、游戏 35–50%、办公 22–35%（纯函数 `validate_fan_change` 有单元测试覆盖）。
+v0.3 / v0.4 已开放：`SystemPerMode`（模式切换）、`CPUPower`（自定义功耗配置）与 `CPUThermometer`（只读温度）。v0.5 开放了风扇转速上限写入：先写 `MaxFanSpeedSwitch=1`，再写 `MaxFanSpeed=固件值`（22–58，对应 2200–5800 RPM），然后 `read_info()` 读回校验。界面通过 `jlc_view_logic::fan_level_rpm()` 换算并直接显示为 RPM（数值 × 100）。范围随当前模式变化：狂飙 / 自定义 5000–5800 RPM、游戏 3500–5000 RPM、办公 2200–3500 RPM（纯函数 `validate_fan_change` 有单元测试覆盖）。
 
-`AppSettings` 的 `fan` 字段保存三个模式各自的转速上限（`fastest` / `playing` / `work`，默认 53 / 43 / 27%，与旧版控制中心一致）。在风扇页点击 − / + 会立即写入并保存到当前模式；通过模式卡片切换、进入 / 退出自定义模式时，程序在固件切换成功后自动写入目标模式保存的转速上限；若外部（Fn 快捷键 / OSD）改变 `SystemPerMode`，轮询发现模式变化后同样会自动套用对应模式保存的上限。自定义模式与狂飙模式共用 `fastest` 槽位。
+`AppSettings` 的 `fan` 字段保存三个模式各自的转速上限（`fastest` / `playing` / `work`，默认 53 / 43 / 27（即 5300 / 4300 / 2700 RPM），与旧版控制中心一致）。在风扇页点击 − / + 会立即写入并保存到当前模式；通过模式卡片切换、进入 / 退出自定义模式时，程序在固件切换成功后自动写入目标模式保存的转速上限；若外部（Fn 快捷键 / OSD）改变 `SystemPerMode`，轮询发现模式变化后同样会自动套用对应模式保存的上限。自定义模式与狂飙模式共用 `fastest` 槽位。
 
 ### 设置与采样间隔
 
@@ -134,6 +134,6 @@ v0.3 的模式切换、自定义功耗配置与退出复位已实现第 1–5 �
 | 分层 | `argus-core` / `argus-app` / `argus-view-logic` / `src-gpui` | `jlc-core` / `jlc-app` / `jlc-view-logic` / `src-gpui` |
 | 数据发布 | 采样线程 → `Arc<Snapshot>` | 相同 |
 | 提权 | 可选特权服务 + PawnIO | 当前直接要求管理员读取 ACPI-WMI；后续可评估独立特权 helper |
-| 写入硬件 | 基本只读（进程操作除外） | v0.3 已接入固件模式切换与自定义功耗/GPU 时钟；风扇写入待接入 |
+| 写入硬件 | 基本只读（进程操作除外） | 已接入固件模式切换、自定义功耗/GPU 时钟与风扇转速上限写入 |
 
 Argus 使用 AGPL-3.0 许可；本项目仅参考其公开文档中的架构描述，未复制其源代码。

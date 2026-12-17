@@ -45,6 +45,14 @@ pub fn fan_level_range(mode: ModeId) -> (u8, u8) {
     }
 }
 
+/// Converts the firmware's fan speed unit (hundreds of RPM) to RPM.
+///
+/// The old control center showed these values as `level * 100` RPM, e.g.
+/// `27` → `2700 RPM` and `58` → `5800 RPM`.
+pub fn fan_level_rpm(level: u8) -> u16 {
+    u16::from(level) * 100
+}
+
 /// Default fan level used when the firmware has not reported one yet.
 pub fn default_fan_level(mode: ModeId) -> u8 {
     match mode {
@@ -217,6 +225,9 @@ mod tests {
             let default = default_fan_level(mode);
             assert!(min <= default && default <= max);
         }
+        assert_eq!(fan_level_rpm(22), 2200);
+        assert_eq!(fan_level_rpm(53), 5300);
+        assert_eq!(fan_level_rpm(58), 5800);
     }
 
     #[test]

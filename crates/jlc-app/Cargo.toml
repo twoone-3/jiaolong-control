@@ -7,6 +7,7 @@ description = "Application orchestration, sampling scheduling and persisted sett
 
 [dependencies]
 jlc-core = { path = "../jlc-core" }
+jlc-view-logic = { path = "../jlc-view-logic" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

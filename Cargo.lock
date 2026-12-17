@@ -3689,6 +3689,7 @@ name = "jlc-app"
 version = "0.5.0"
 dependencies = [
  "jlc-core",
+ "jlc-view-logic",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

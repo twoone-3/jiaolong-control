@@ -17,6 +17,7 @@ use jlc_core::{
     AcType, GpuClock, HostInfo, PowerSource, SystemMode, SystemSampler, Telemetry, VendorInfo,
     VendorWmi, power,
 };
+use jlc_view_logic::fan_level_rpm;
 use serde::{Deserialize, Serialize};
 
 /// Safe defaults and ranges for the custom power profile (R7 7745HX target).
@@ -171,7 +172,10 @@ fn validate_fan_change(
     let (min, max) = fan_range_for(mode, custom).ok_or(ControlError::CurrentModeUnknown)?;
     if !(min..=max).contains(&level) {
         return Err(ControlError::InvalidParameter(format!(
-            "当前模式下风扇转速上限需在 {min}–{max}% 之间（当前 {level}%）"
+            "当前模式下风扇转速上限需在 {}–{} RPM 之间（当前 {} RPM）",
+            fan_level_rpm(min),
+            fan_level_rpm(max),
+            fan_level_rpm(level)
         )));
     }
     Ok(())
@@ -314,9 +318,9 @@ fn apply_fan_level(
     }
     if actual != Some(level) {
         return Err(ControlError::Rejected(format!(
-            "读回的风扇上限为 {}",
+            "读回的风扇转速上限为 {}",
             actual
-                .map(|v| format!("{v}%"))
+                .map(|v| format!("{} RPM", fan_level_rpm(v)))
                 .unwrap_or_else(|| "未知".to_string())
         )));
     }
@@ -717,7 +721,8 @@ fn unix_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Per-mode saved maximum fan speed (percent of full speed, 22–58).
+/// Per-mode saved maximum fan speed in firmware units of 100 RPM (22–58,
+/// shown in the UI as 2200–5800 RPM).
 ///
 /// Performance and custom profiles share `fastest`; game and office modes have
 /// their own slots, matching the original control center behaviour where
@@ -1017,7 +1022,7 @@ mod tests {
         assert_eq!(
             validate_fan_change(true, ac, jack, Some(SystemMode::Performance), false, 49),
             Err(ControlError::InvalidParameter(
-                "当前模式下风扇转速上限需在 50–58% 之间（当前 49%）".to_string()
+                "当前模式下风扇转速上限需在 5000–5800 RPM 之间（当前 4900 RPM）".to_string()
             ))
         );
         assert_eq!(
@@ -1031,7 +1036,7 @@ mod tests {
         assert_eq!(
             validate_fan_change(true, ac, jack, Some(SystemMode::Quiet), false, 36),
             Err(ControlError::InvalidParameter(
-                "当前模式下风扇转速上限需在 22–35% 之间（当前 36%）".to_string()
+                "当前模式下风扇转速上限需在 2200–3500 RPM 之间（当前 3600 RPM）".to_string()
             ))
         );
         assert_eq!(
