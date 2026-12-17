@@ -7,8 +7,6 @@
 
 ![自定义调参](docs/images/custom-tuning.png)
 
-![风扇](docs/images/fan.png)
-
 ![设置](docs/images/settings.png)
 
 ## 项目边界
@@ -20,14 +18,14 @@
 
 ## 当前状态
 
-**v0.5.0 · 风扇页 + 设置页**。
+**v0.5.0 · 概览页风扇控制 + 设置页**。
 
 ### 界面设计
 
 - 主背景 `#13161C`，卡片 `#1C212B` + 1px 半透明微光描边 `rgba(255,255,255,0.08)` + 12px 圆角
 - 全局强调色只有两种：**电光青 `#00E5FF`** 与 **琥珀橙 `#FF9100`**（仅用于狂暴模式与高温警示）
-- 左侧 64px 极窄图标导航栏（概览 / 自定义调参 / 风扇 / 设置，带悬浮提示）
-- 右侧 Bento Grid：CPU / GPU / 风扇环形仪表卡片 + 性能模式 / 内存 / 存储模块 + 设备信息条
+- 左侧 64px 极窄图标导航栏（概览 / 自定义调参 / 设置，带悬浮提示）
+- 右侧 Bento Grid：CPU / GPU / 风扇卡片（风扇卡片内直接调节转速上限）+ 性能模式 / 内存 / 存储模块
 - 图标使用 GPUI Kit `AllAssets` 的完整 Lucide 图标集
 - 硬件读数使用无衬线等宽数字字体（Bahnschrift）、极细 3px 线性进度条与环形仪表盘；克制、通透，无斜切角与厚重渐变
 - 字号整体放大：最小可见文字 13px、正文 13.5–14.5px、标题 15–23px，接近终端默认字号的可读性
@@ -50,15 +48,16 @@
   - 显卡核心时钟偏移：0–200 MHz（100 为默认；通过 `KaronOC.dll` 写入）
   - 步进按钮调整并持久化到 `%APPDATA%\JiaoLongControl\settings.json`
   - 「应用并进入自定义模式」/「应用更改」/「退出自定义模式」/「恢复默认」；退出时关闭自定义功耗并恢复默认显卡时钟
-- **风扇页**（图标导航栏「风扇」）：
-  - CPU / GPU 风扇环形转速仪表与占空估算
-  - 风扇转速上限以 **RPM** 直接显示和调节（例如 3500 RPM；固件值每 1 代表 100 RPM，点击 − / + 每次调整 100 RPM），立即写入 `MaxFanSpeedSwitch=ON` 与 `MaxFanSpeed`（方法 20 / 21）并读回校验
+- **概览页风扇卡片**：
+  - CPU 风扇环形 RPM 仪表 + GPU 风扇转速
+  - 风扇转速上限直接在卡片上以 **RPM** 显示和调节（例如 5300 RPM；固件值每 1 代表 100 RPM，点击 − / + 每次调整 100 RPM），立即写入 `MaxFanSpeedSwitch=ON` 与 `MaxFanSpeed`（方法 20 / 21）并读回校验
   - **每个性能模式独立保存转速上限**（狂飙 / 自定义共用同一上限 5000–5800 RPM、游戏 3500–5000 RPM、办公 2200–3500 RPM；默认 5300 / 4300 / 2700 RPM，与旧版控制中心一致），切换模式（包括 Fn 快捷键等固件侧切换）时自动套用对应模式的保存值
-  - 同样受管理员权限、交流电源、非 USB-C 供电门控；支持「恢复当前模式默认转速」
+  - 受管理员权限、交流电源、非 USB-C 供电校验，失败通过底部 Toast 提示
 - **设置页**（图标导航栏「设置」）：
   - 采样刷新间隔：0.5 秒 / 1 秒 / 2 秒，**运行时立即生效**并保存
   - 查看配置文件路径、打开配置目录、恢复默认设置（只重置本地配置，不写固件）
   - 系统与权限信息：适配机型、版本、开机任务、固件接口、KaronOC.dll 加载状态、写入前提
+- 界面精简：无独立风扇页，卡片只保留数值、单位与必要操作，说明文字不再重复堆叠
 - 没有管理员权限时自动降级为“仅系统遥测”，并明确提示需要管理员权限
 
 **还没做**（见 [路线图](docs/roadmap.md)）：风扇曲线编辑、托盘常驻、开机自启的可视化开关、安装包与代码签名。
@@ -168,4 +167,4 @@ cargo build --release -p jiaolong-control
 
 ### English summary
 
-**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.5 adds a **fan page** (CPU/GPU RPM gauges and mode-aware maximum fan level writing with read-back verification) and a **settings page** (live refresh interval, config folder actions, default reset and system/permission overview) on top of the **Fluent Design 2.0 inspired slate + acrylic Bento UI**, NVIDIA GPU telemetry via NVML, firmware performance-mode switching and the custom tuning page (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`). Tray support and packaging are on the roadmap. Licensed under Apache-2.0.
+**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.5 adds **mode-aware fan speed control directly on the overview fan card** (RPM gauges, RPM stepping and maximum fan speed writing with read-back verification) and a **settings page** (live refresh interval, config folder actions, default reset and system/permission overview) on top of the **Fluent Design 2.0 inspired slate + acrylic Bento UI**, NVIDIA GPU telemetry via NVML, firmware performance-mode switching and the custom tuning page (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`). Tray support and packaging are on the roadmap. Licensed under Apache-2.0.

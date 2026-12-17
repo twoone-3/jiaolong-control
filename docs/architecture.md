@@ -14,7 +14,7 @@
 | `crates/jlc-core` | 领域模型（模式、供电、遥测）、Win32 电源 API、WMI 查询、厂商 ACPI-WMI 协议、NVML GPU 遥测 | `sysinfo`、`wmi`、`nvml-wrapper`、`windows` |
 | `crates/jlc-view-logic` | 模式配色与文案、单位换算/格式化等纯展示规则 | 无（可在任意平台单测） |
 | `crates/jlc-app` | 采样线程、不可变 `Snapshot`、设置持久化 | `jlc-core`、`serde` |
-| `src-gpui` | GPUI Kit 桌面外壳：Fluent 2.0 主题、图标导航栏、Bento 卡片、环形仪表、风扇页、设置页、Toast、刷新订阅 | `gpui-kit`、`jlc-app`、`jlc-view-logic` |
+| `src-gpui` | GPUI Kit 桌面外壳：Fluent 2.0 主题、图标导航栏、Bento 卡片、环形仪表、概览页风扇卡片、设置页、Toast、刷新订阅 | `gpui-kit`、`jlc-app`、`jlc-view-logic` |
 
 ### 界面主题（v0.4）
 
@@ -67,7 +67,7 @@ GPUI 视图在 `Dashboard::new` 中启动一个 500ms 的轻量循环：只有 `
 
 v0.3 / v0.4 已开放：`SystemPerMode`（模式切换）、`CPUPower`（自定义功耗配置）与 `CPUThermometer`（只读温度）。v0.5 开放了风扇转速上限写入：先写 `MaxFanSpeedSwitch=1`，再写 `MaxFanSpeed=固件值`（22–58，对应 2200–5800 RPM），然后 `read_info()` 读回校验。界面通过 `jlc_view_logic::fan_level_rpm()` 换算并直接显示为 RPM（数值 × 100）。范围随当前模式变化：狂飙 / 自定义 5000–5800 RPM、游戏 3500–5000 RPM、办公 2200–3500 RPM（纯函数 `validate_fan_change` 有单元测试覆盖）。
 
-`AppSettings` 的 `fan` 字段保存三个模式各自的转速上限（`fastest` / `playing` / `work`，默认 53 / 43 / 27（即 5300 / 4300 / 2700 RPM），与旧版控制中心一致）。在风扇页点击 − / + 会立即写入并保存到当前模式；通过模式卡片切换、进入 / 退出自定义模式时，程序在固件切换成功后自动写入目标模式保存的转速上限；若外部（Fn 快捷键 / OSD）改变 `SystemPerMode`，轮询发现模式变化后同样会自动套用对应模式保存的上限。自定义模式与狂飙模式共用 `fastest` 槽位。
+`AppSettings` 的 `fan` 字段保存三个模式各自的转速上限（`fastest` / `playing` / `work`，默认 53 / 43 / 27（即 5300 / 4300 / 2700 RPM），与旧版控制中心一致）。在概览页风扇卡片点击 − / + 会立即写入并保存到当前模式；通过模式卡片切换、进入 / 退出自定义模式时，程序在固件切换成功后自动写入目标模式保存的转速上限；若外部（Fn 快捷键 / OSD）改变 `SystemPerMode`，轮询发现模式变化后同样会自动套用对应模式保存的上限。自定义模式与狂飙模式共用 `fastest` 槽位。
 
 ### 设置与采样间隔
 
