@@ -7,13 +7,14 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::progress::ProgressCircle;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::{Icon, Sizable, Size, TitleBar};
 use gpui_kit::*;
 use jlc_app::{
     AppSettings, CustomValues, GPU_CLOCK_DEFAULT, GPU_CLOCK_MAX, GPU_CLOCK_MIN, SPPT_MAX, SPPT_MIN,
     Sampler, Snapshot, TEMP_WALL_MAX, TEMP_WALL_MIN, spl_range,
 };
-use jlc_core::{PowerSource, SystemMode};
+use jlc_core::{AcType, PowerSource, SystemMode};
 use jlc_view_logic::{self as vl, ModeId, ModeSpec};
 
 use crate::theme;
@@ -76,6 +77,14 @@ pub struct Dashboard {
     page: Page,
     settings: AppSettings,
     draft: CustomValues,
+    fan_slider: Entity<SliderState>,
+    temp_slider: Entity<SliderState>,
+    spl_slider: Entity<SliderState>,
+    sppt_slider: Entity<SliderState>,
+    gpu_slider: Entity<SliderState>,
+    /// Fan value while the slider is being dragged, before the write on release.
+    fan_live: Option<u8>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Dashboard {
@@ -93,6 +102,70 @@ impl Dashboard {
             .unwrap_or(Page::Overview);
         let sampler = Sampler::start(settings.interval());
         let snapshot = sampler.latest();
+
+        let (spl_min, spl_max) = spl_range(&snapshot.host.cpu_brand);
+        let fan_slider = cx.new(|_| {
+            SliderState::new()
+                .min(22.0)
+                .max(58.0)
+                .step(1.0)
+                .default_value(53.0)
+        });
+        let temp_slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(TEMP_WALL_MIN))
+                .max(f32::from(TEMP_WALL_MAX))
+                .step(1.0)
+                .default_value(f32::from(draft.temp_wall))
+        });
+        let spl_slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(spl_min))
+                .max(f32::from(spl_max))
+                .step(1.0)
+                .default_value(f32::from(draft.spl))
+        });
+        let sppt_slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(SPPT_MIN))
+                .max(f32::from(SPPT_MAX))
+                .step(1.0)
+                .default_value(f32::from(draft.sppt))
+        });
+        let gpu_slider = cx.new(|_| {
+            SliderState::new()
+                .min(f32::from(GPU_CLOCK_MIN))
+                .max(f32::from(GPU_CLOCK_MAX))
+                .step(1.0)
+                .default_value(f32::from(draft.gpu_core_clock))
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(
+            cx.subscribe(&fan_slider, |this, _slider, event: &SliderEvent, cx| {
+                this.on_fan_slider_event(event, cx);
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&temp_slider, |this, _slider, event: &SliderEvent, cx| {
+                this.on_custom_slider_event(CustomField::TempWall, event, cx);
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&spl_slider, |this, _slider, event: &SliderEvent, cx| {
+                this.on_custom_slider_event(CustomField::Spl, event, cx);
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&sppt_slider, |this, _slider, event: &SliderEvent, cx| {
+                this.on_custom_slider_event(CustomField::Sppt, event, cx);
+            }),
+        );
+        subscriptions.push(
+            cx.subscribe(&gpu_slider, |this, _slider, event: &SliderEvent, cx| {
+                this.on_custom_slider_event(CustomField::GpuClock, event, cx);
+            }),
+        );
 
         // Mirror the latest immutable snapshot into the view at 2 Hz. The
         // sampler thread itself polls at the configured interval.
@@ -155,6 +228,13 @@ impl Dashboard {
             page,
             settings,
             draft,
+            fan_slider,
+            temp_slider,
+            spl_slider,
+            sppt_slider,
+            gpu_slider,
+            fan_live: None,
+            _subscriptions: subscriptions,
         }
     }
 
@@ -185,6 +265,107 @@ impl Dashboard {
         } else {
             saved
         })
+    }
+
+    fn display_fan_level(&self) -> Option<u8> {
+        self.fan_live.or_else(|| self.current_fan_level())
+    }
+
+    fn clamp_fan_slider(&self, value: f32) -> u8 {
+        let (min, max) = self
+            .active_mode()
+            .map(vl::fan_level_range)
+            .unwrap_or((22, 58));
+        (value.round() as i32).clamp(i32::from(min), i32::from(max)) as u8
+    }
+
+    fn on_fan_slider_event(&mut self, event: &SliderEvent, cx: &mut Context<Self>) {
+        match event {
+            SliderEvent::Change(SliderValue::Single(value)) => {
+                self.fan_live = Some(self.clamp_fan_slider(*value));
+                cx.notify();
+            }
+            SliderEvent::Release(SliderValue::Single(value)) => {
+                let level = self.clamp_fan_slider(*value);
+                self.fan_live = None;
+                self.commit_fan_slider(level, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_fan_slider(&mut self, level: u8, cx: &mut Context<Self>) {
+        let Some(id) = self.active_mode() else {
+            self.set_notice(
+                Notice::error("厂商 ACPI-WMI 接口不可用，请以管理员身份运行程序"),
+                cx,
+            );
+            return;
+        };
+        let (min, max) = vl::fan_level_range(id);
+        let level = level.clamp(min, max);
+        if self.current_fan_level() == Some(level) {
+            cx.notify();
+            return;
+        }
+        self.apply_fan_value(id, level, cx);
+    }
+
+    fn sync_sliders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (fan_min, fan_max) = self
+            .active_mode()
+            .map(vl::fan_level_range)
+            .unwrap_or((22, 58));
+        let fan_target = self
+            .display_fan_level()
+            .map(f32::from)
+            .unwrap_or(53.0)
+            .clamp(f32::from(fan_min), f32::from(fan_max));
+        let fan_slider = self.fan_slider.clone();
+        fan_slider.update(cx, |state, cx| {
+            sync_slider_state(
+                state,
+                f32::from(fan_min),
+                f32::from(fan_max),
+                fan_target,
+                window,
+                cx,
+            );
+        });
+
+        let values = self.clamped_draft();
+        let (spl_min, spl_max) = spl_range(&self.snapshot.host.cpu_brand);
+        let sliders = [
+            (
+                self.temp_slider.clone(),
+                f32::from(TEMP_WALL_MIN),
+                f32::from(TEMP_WALL_MAX),
+                f32::from(values.temp_wall),
+            ),
+            (
+                self.spl_slider.clone(),
+                f32::from(spl_min),
+                f32::from(spl_max),
+                f32::from(values.spl),
+            ),
+            (
+                self.sppt_slider.clone(),
+                f32::from(SPPT_MIN),
+                f32::from(SPPT_MAX),
+                f32::from(values.sppt),
+            ),
+            (
+                self.gpu_slider.clone(),
+                f32::from(GPU_CLOCK_MIN),
+                f32::from(GPU_CLOCK_MAX),
+                f32::from(values.gpu_core_clock),
+            ),
+        ];
+        for (entity, min, max, value) in sliders {
+            entity.update(cx, |state, cx| {
+                sync_slider_state(state, min, max, value, window, cx);
+            });
+        }
     }
 
     /// Writes a fan ceiling and remembers it for the current mode.
@@ -420,36 +601,51 @@ impl Dashboard {
         cx.notify();
     }
 
-    fn step_custom(&mut self, field: CustomField, delta: i32, cx: &mut Context<Self>) {
-        let current = self.clamped_draft();
+    fn with_custom_field(&self, field: CustomField, value: u32) -> CustomValues {
+        let mut next = self.clamped_draft();
         let (spl_min, spl_max) = spl_range(&self.snapshot.host.cpu_brand);
-        let next = match field {
+        match field {
             CustomField::TempWall => {
-                let mut next = current;
-                next.temp_wall = step_u8(current.temp_wall, delta, TEMP_WALL_MIN, TEMP_WALL_MAX);
-                next
+                next.temp_wall =
+                    value.clamp(u32::from(TEMP_WALL_MIN), u32::from(TEMP_WALL_MAX)) as u8;
             }
             CustomField::Spl => {
-                let mut next = current;
-                next.spl = step_u8(current.spl, delta, spl_min, spl_max);
-                next
+                next.spl = value.clamp(u32::from(spl_min), u32::from(spl_max)) as u8;
             }
             CustomField::Sppt => {
-                let mut next = current;
-                next.sppt = step_u8(current.sppt, delta, SPPT_MIN, SPPT_MAX);
-                next
+                next.sppt = value.clamp(u32::from(SPPT_MIN), u32::from(SPPT_MAX)) as u8;
             }
             CustomField::GpuClock => {
-                let mut next = current;
                 next.gpu_core_clock =
-                    step_u16(current.gpu_core_clock, delta, GPU_CLOCK_MIN, GPU_CLOCK_MAX);
-                next
+                    value.clamp(u32::from(GPU_CLOCK_MIN), u32::from(GPU_CLOCK_MAX)) as u16;
             }
-        };
-        if next == self.clamped_draft() {
-            return;
         }
+        next
+    }
 
+    fn on_custom_slider_event(
+        &mut self,
+        field: CustomField,
+        event: &SliderEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SliderEvent::Change(SliderValue::Single(value)) => {
+                let next = self.with_custom_field(field, value.round().max(0.0) as u32);
+                if next != self.clamped_draft() {
+                    self.draft = next;
+                    cx.notify();
+                }
+            }
+            SliderEvent::Release(SliderValue::Single(value)) => {
+                let next = self.with_custom_field(field, value.round().max(0.0) as u32);
+                self.commit_custom_values(next, cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_custom_values(&mut self, next: CustomValues, cx: &mut Context<Self>) {
         if self.snapshot.is_custom_active() {
             match self.sampler.update_custom(next) {
                 Ok(()) => {
@@ -459,11 +655,29 @@ impl Dashboard {
                     self.snapshot = self.sampler.latest();
                     self.set_notice(Notice::success("已更新自定义参数"), cx);
                 }
-                Err(err) => self.set_notice(Notice::error(err.to_string()), cx),
+                Err(err) => {
+                    self.draft = self.settings.custom;
+                    self.set_notice(Notice::error(err.to_string()), cx);
+                }
             }
         } else {
             self.store_draft(next, cx);
         }
+    }
+
+    fn step_custom(&mut self, field: CustomField, delta: i32, cx: &mut Context<Self>) {
+        let current = self.clamped_draft();
+        let value = match field {
+            CustomField::TempWall => i32::from(current.temp_wall) + delta,
+            CustomField::Spl => i32::from(current.spl) + delta,
+            CustomField::Sppt => i32::from(current.sppt) + delta,
+            CustomField::GpuClock => i32::from(current.gpu_core_clock) + delta,
+        };
+        let next = self.with_custom_field(field, value.max(0) as u32);
+        if next == current {
+            return;
+        }
+        self.commit_custom_values(next, cx);
     }
 
     fn apply_custom(&mut self, cx: &mut Context<Self>) {
@@ -783,17 +997,16 @@ impl Dashboard {
             .child(self.page_header());
         match self.page {
             Page::Overview => content
-                .flex_1()
-                .child(self.overview_row_one(cx).flex_1())
-                .child(self.overview_row_two(cx).flex_1()),
+                .child(self.overview_row_one(cx))
+                .child(self.overview_row_two(cx))
+                .child(self.device_bar()),
             Page::Custom => content
-                .flex_1()
-                .child(self.custom_tiles(cx).flex_1())
-                .child(self.custom_actions(cx)),
+                .child(self.custom_tiles(cx))
+                .child(self.custom_actions(cx))
+                .child(self.custom_summary()),
             Page::Settings => content
-                .flex_1()
-                .child(self.settings_row_one(cx).flex_1())
-                .child(self.settings_row_two().flex_1()),
+                .child(self.settings_row_one(cx))
+                .child(self.settings_row_two()),
         }
     }
 }
@@ -829,7 +1042,12 @@ impl Dashboard {
         let brand = if host.cpu_brand.is_empty() {
             "正在读取处理器型号…".to_string()
         } else {
-            host.cpu_brand.clone()
+            // Drop the "with Radeon Graphics" suffix so the name stays on one line.
+            host.cpu_brand
+                .split(" with ")
+                .next()
+                .unwrap_or(&host.cpu_brand)
+                .to_string()
         };
 
         theme::panel()
@@ -842,10 +1060,9 @@ impl Dashboard {
             .child(
                 div()
                     .flex()
-                    .flex_1()
                     .items_center()
-                    .gap(px(20.))
-                    .mt(px(8.))
+                    .gap(px(12.))
+                    .mt(px(16.))
                     .child(ring_gauge(
                         "cpu-ring",
                         Some(usage),
@@ -862,7 +1079,7 @@ impl Dashboard {
                             .min_w(px(0.))
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(px(13.))
                                     .text_color(theme::secondary())
                                     .child(brand),
                             )
@@ -945,10 +1162,9 @@ impl Dashboard {
             .child(
                 div()
                     .flex()
-                    .flex_1()
                     .items_center()
-                    .gap(px(20.))
-                    .mt(px(8.))
+                    .gap(px(12.))
+                    .mt(px(16.))
                     .child(ring_gauge(
                         "gpu-ring",
                         usage,
@@ -967,7 +1183,7 @@ impl Dashboard {
                             .min_w(px(0.))
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(px(13.))
                                     .text_color(theme::secondary())
                                     .child(name),
                             )
@@ -1017,14 +1233,7 @@ impl Dashboard {
             .gpu_fan_rpm
             .map(|rpm| format!("{rpm} RPM"))
             .unwrap_or_else(|| "—".to_string());
-        let current = self.current_fan_level();
-        let range = self.active_mode().map(vl::fan_level_range);
-        let fraction = match (current, range) {
-            (Some(level), Some((min, max))) if max > min => {
-                (level.saturating_sub(min)) as f32 / (max - min) as f32
-            }
-            _ => 0.0,
-        };
+        let current = self.display_fan_level();
         let limit_value = current
             .map(|level| vl::fan_level_rpm(level).to_string())
             .unwrap_or_else(|| "—".to_string());
@@ -1034,10 +1243,9 @@ impl Dashboard {
             .child(
                 div()
                     .flex()
-                    .flex_1()
                     .items_center()
-                    .gap(px(16.))
-                    .mt(px(8.))
+                    .gap(px(14.))
+                    .mt(px(16.))
                     .child(ring_gauge(
                         "fan-ring",
                         fan_percent,
@@ -1051,7 +1259,7 @@ impl Dashboard {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(12.))
+                            .gap(px(10.))
                             .flex_1()
                             .min_w(px(0.))
                             .child(metric_row("GPU 风扇", gpu_fan))
@@ -1101,7 +1309,14 @@ impl Dashboard {
                                             )
                                             .child(self.fan_step_button("plus", 1, cx)),
                                     )
-                                    .child(thin_bar(fraction, theme::accent())),
+                                    .child(
+                                        div().w_full().child(
+                                            Slider::new(&self.fan_slider)
+                                                .horizontal()
+                                                .bg(theme::accent())
+                                                .text_color(theme::text()),
+                                        ),
+                                    ),
                             ),
                     ),
             )
@@ -1172,12 +1387,10 @@ impl Dashboard {
                     .flex_col()
                     .gap(px(10.))
                     .mt(px(16.))
-                    .flex_1()
                     .child(
                         div()
                             .flex()
                             .gap(px(10.))
-                            .flex_1()
                             .child(self.mode_tile(specs[0], current, cx))
                             .child(self.mode_tile(specs[1], current, cx)),
                     )
@@ -1185,7 +1398,6 @@ impl Dashboard {
                         div()
                             .flex()
                             .gap(px(10.))
-                            .flex_1()
                             .child(self.mode_tile(specs[2], current, cx))
                             .child(self.mode_tile(specs[3], current, cx)),
                     ),
@@ -1228,7 +1440,8 @@ impl Dashboard {
             .items_center()
             .gap(px(14.))
             .flex_1()
-            .px(px(18.))
+            .h(px(78.))
+            .px(px(16.))
             .bg(bg)
             .border_1()
             .border_color(border)
@@ -1239,12 +1452,12 @@ impl Dashboard {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(42.))
+                    .size(px(38.))
                     .rounded(px(10.))
                     .bg(icon_bg)
                     .child(
                         Icon::new(icon)
-                            .with_size(Size::Size(px(21.)))
+                            .with_size(Size::Size(px(20.)))
                             .text_color(icon_color),
                     ),
             )
@@ -1252,7 +1465,7 @@ impl Dashboard {
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .text_size(px(16.))
+                    .text_size(px(15.5))
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
                     } else {
@@ -1262,9 +1475,9 @@ impl Dashboard {
                     .child(spec.title_zh),
             );
         let tile = if selected {
-            tile.child(div().size(px(7.)).rounded_full().bg(accent))
+            tile.child(div().size(px(6.)).rounded_full().bg(accent))
         } else {
-            tile.child(div().size(px(7.)).rounded_full().bg(theme::white(0.08)))
+            tile.child(div().size(px(6.)).rounded_full().bg(theme::white(0.08)))
         };
 
         let id = spec.id;
@@ -1282,6 +1495,7 @@ impl Dashboard {
 
         theme::panel()
             .p(px(18.))
+            .justify_between()
             .child(panel_header(
                 IconName::MemoryStick,
                 "内存",
@@ -1291,43 +1505,41 @@ impl Dashboard {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(12.))
-                    .flex_1()
+                    .items_end()
+                    .justify_between()
+                    .mt(px(14.))
                     .child(
                         div()
-                            .flex()
-                            .items_end()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .font_family(theme::numeric_font())
-                                    .text_size(px(36.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child(vl::format_percent(percent)),
-                            )
-                            .child(
-                                div()
-                                    .pb(px(4.))
-                                    .font_family(theme::numeric_font())
-                                    .text_size(px(13.5))
-                                    .text_color(theme::secondary())
-                                    .child(format!(
-                                        "{} / {} GB",
-                                        vl::format_gb(t.memory_used_bytes),
-                                        vl::format_gb(t.memory_total_bytes)
-                                    )),
-                            ),
+                            .font_family(theme::numeric_font())
+                            .text_size(px(36.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(vl::format_percent(percent)),
                     )
-                    .child(thin_bar(percent / 100.0, theme::accent()))
                     .child(
                         div()
+                            .pb(px(4.))
+                            .font_family(theme::numeric_font())
                             .text_size(px(13.5))
-                            .text_color(theme::muted())
-                            .child(format!("可用 {} GB", vl::format_gb(available))),
+                            .text_color(theme::secondary())
+                            .child(format!(
+                                "{} / {} GB",
+                                vl::format_gb(t.memory_used_bytes),
+                                vl::format_gb(t.memory_total_bytes)
+                            )),
                     ),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .child(thin_bar(percent / 100.0, theme::accent())),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .text_size(px(13.5))
+                    .text_color(theme::muted())
+                    .child(format!("可用 {} GB", vl::format_gb(available))),
             )
     }
 
@@ -1337,6 +1549,7 @@ impl Dashboard {
 
         theme::panel()
             .p(px(18.))
+            .justify_between()
             .child(panel_header(
                 IconName::HardDrive,
                 "存储",
@@ -1346,52 +1559,88 @@ impl Dashboard {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(12.))
-                    .flex_1()
+                    .items_end()
+                    .justify_between()
+                    .mt(px(14.))
                     .child(
                         div()
-                            .flex()
-                            .items_end()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .font_family(theme::numeric_font())
-                                    .text_size(px(36.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child(match &disk {
-                                        Some(_) => vl::format_percent(percent),
-                                        None => "—".to_string(),
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .pb(px(4.))
-                                    .text_size(px(13.5))
-                                    .text_color(theme::secondary())
-                                    .child(match &disk {
-                                        Some(d) => {
-                                            format!("可用 {} GB", vl::format_gb(d.available_bytes))
-                                        }
-                                        None => "未检测到磁盘".to_string(),
-                                    }),
-                            ),
+                            .font_family(theme::numeric_font())
+                            .text_size(px(36.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(match &disk {
+                                Some(_) => vl::format_percent(percent),
+                                None => "—".to_string(),
+                            }),
                     )
-                    .child(thin_bar(percent / 100.0, theme::accent()))
-                    .child(div().text_size(px(13.5)).text_color(theme::muted()).child(
-                        match &disk {
-                            Some(d) => format!(
-                                "总容量 {} GB · {} {}",
-                                vl::format_gb(d.total_bytes),
-                                d.mount_point,
-                                d.file_system
-                            ),
-                            None => "—".to_string(),
-                        },
-                    )),
+                    .child(
+                        div()
+                            .pb(px(4.))
+                            .text_size(px(13.5))
+                            .text_color(theme::secondary())
+                            .child(match &disk {
+                                Some(d) => {
+                                    format!("可用 {} GB", vl::format_gb(d.available_bytes))
+                                }
+                                None => "未检测到磁盘".to_string(),
+                            }),
+                    ),
             )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .child(thin_bar(percent / 100.0, theme::accent())),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .text_size(px(13.5))
+                    .text_color(theme::muted())
+                    .child(match &disk {
+                        Some(d) => format!(
+                            "总容量 {} GB · {} {}",
+                            vl::format_gb(d.total_bytes),
+                            d.mount_point,
+                            d.file_system
+                        ),
+                        None => "—".to_string(),
+                    }),
+            )
+    }
+
+    fn device_bar(&self) -> Div {
+        let t = &self.snapshot.telemetry;
+        let adapter = match self.snapshot.vendor.ac_type {
+            Some(AcType::TypeC) => "USB-C",
+            Some(AcType::CircularJack) => "圆口",
+            None => "—",
+        };
+
+        theme::panel().p(px(14.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(18.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            Icon::new(IconName::Laptop)
+                                .with_size(Size::Size(px(17.)))
+                                .text_color(theme::accent()),
+                        )
+                        .child(device_item("运行时间", vl::format_uptime(t.uptime_secs))),
+                )
+                .child(v_divider())
+                .child(device_item("供电接口", adapter.to_string()))
+                .child(v_divider())
+                .child(device_item(
+                    "版本",
+                    format!("JiaoLong Control v{}", env!("CARGO_PKG_VERSION")),
+                )),
+        )
     }
 
     // ------------------------------------------------------------------
@@ -1404,68 +1653,52 @@ impl Dashboard {
 
         div()
             .flex()
-            .flex_col()
             .gap(px(14.))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(14.))
-                    .flex_1()
-                    .child(self.custom_tile(
-                        CustomField::TempWall,
-                        IconName::Thermometer,
-                        "CPU 温度墙",
-                        "TEMP WALL",
-                        format!("{}", values.temp_wall),
-                        "℃",
-                        u32::from(TEMP_WALL_MIN),
-                        u32::from(TEMP_WALL_MAX),
-                        u32::from(values.temp_wall),
-                        cx,
-                    ))
-                    .child(self.custom_tile(
-                        CustomField::Spl,
-                        IconName::PlugZap,
-                        "长时功耗墙",
-                        "SPL",
-                        format!("{}", values.spl),
-                        "W",
-                        u32::from(spl_min),
-                        u32::from(spl_max),
-                        u32::from(values.spl),
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(14.))
-                    .flex_1()
-                    .child(self.custom_tile(
-                        CustomField::Sppt,
-                        IconName::Bolt,
-                        "短时功耗墙",
-                        "SPPT",
-                        format!("{}", values.sppt),
-                        "W",
-                        u32::from(SPPT_MIN),
-                        u32::from(SPPT_MAX),
-                        u32::from(values.sppt),
-                        cx,
-                    ))
-                    .child(self.custom_tile(
-                        CustomField::GpuClock,
-                        IconName::Gauge,
-                        "显卡核心时钟",
-                        "GPU CLOCK",
-                        format!("{}", values.gpu_core_clock),
-                        "MHz",
-                        u32::from(GPU_CLOCK_MIN),
-                        u32::from(GPU_CLOCK_MAX),
-                        u32::from(values.gpu_core_clock),
-                        cx,
-                    )),
-            )
+            .items_stretch()
+            .child(self.custom_tile(
+                CustomField::TempWall,
+                IconName::Thermometer,
+                "CPU 温度墙",
+                "TEMP WALL",
+                format!("{}", values.temp_wall),
+                "℃",
+                u32::from(TEMP_WALL_MIN),
+                u32::from(TEMP_WALL_MAX),
+                cx,
+            ))
+            .child(self.custom_tile(
+                CustomField::Spl,
+                IconName::PlugZap,
+                "长时功耗墙",
+                "SPL",
+                format!("{}", values.spl),
+                "W",
+                u32::from(spl_min),
+                u32::from(spl_max),
+                cx,
+            ))
+            .child(self.custom_tile(
+                CustomField::Sppt,
+                IconName::Bolt,
+                "短时功耗墙",
+                "SPPT",
+                format!("{}", values.sppt),
+                "W",
+                u32::from(SPPT_MIN),
+                u32::from(SPPT_MAX),
+                cx,
+            ))
+            .child(self.custom_tile(
+                CustomField::GpuClock,
+                IconName::Gauge,
+                "显卡核心时钟",
+                "GPU CLOCK",
+                format!("{}", values.gpu_core_clock),
+                "MHz",
+                u32::from(GPU_CLOCK_MIN),
+                u32::from(GPU_CLOCK_MAX),
+                cx,
+            ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1479,21 +1712,22 @@ impl Dashboard {
         unit: &'static str,
         min: u32,
         max: u32,
-        value: u32,
         cx: &mut Context<Self>,
     ) -> Div {
-        let fraction = if max > min {
-            value.saturating_sub(min) as f32 / (max - min) as f32
-        } else {
-            0.0
+        let slider = match field {
+            CustomField::TempWall => &self.temp_slider,
+            CustomField::Spl => &self.spl_slider,
+            CustomField::Sppt => &self.sppt_slider,
+            CustomField::GpuClock => &self.gpu_slider,
         };
 
         div()
             .flex()
             .flex_col()
+            .justify_between()
             .gap(px(10.))
             .flex_1()
-            .min_h(px(200.))
+            .min_h(px(250.))
             .p(px(22.))
             .bg(theme::card_fill())
             .border_1()
@@ -1527,52 +1761,51 @@ impl Dashboard {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(16.))
-                    .flex_1()
+                    .items_end()
+                    .justify_between()
                     .child(
                         div()
                             .flex()
                             .items_end()
-                            .justify_between()
+                            .gap(px(4.))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_end()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .font_family(theme::numeric_font())
-                                            .text_size(px(40.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::text())
-                                            .child(value_text),
-                                    )
-                                    .child(
-                                        div()
-                                            .pb(px(6.))
-                                            .text_size(px(14.))
-                                            .text_color(theme::secondary())
-                                            .child(unit),
-                                    ),
+                                    .font_family(theme::numeric_font())
+                                    .text_size(px(36.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child(value_text),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(self.step_button(kicker, "minus", field, -1, cx))
-                                    .child(self.step_button(kicker, "plus", field, 1, cx)),
+                                    .pb(px(5.))
+                                    .text_size(px(14.))
+                                    .text_color(theme::secondary())
+                                    .child(unit),
                             ),
                     )
-                    .child(thin_bar(fraction, theme::accent()))
                     .child(
                         div()
-                            .text_size(px(13.5))
-                            .text_color(theme::muted())
-                            .child(format!("{min}–{max} {unit} · 步进 1")),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(self.step_button(kicker, "minus", field, -1, cx))
+                            .child(self.step_button(kicker, "plus", field, 1, cx)),
                     ),
+            )
+            .child(
+                div().w_full().child(
+                    Slider::new(slider)
+                        .horizontal()
+                        .bg(theme::accent())
+                        .text_color(theme::text()),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .text_color(theme::muted())
+                    .child(format!("{min}–{max} {unit} · 步进 1")),
             )
     }
 
@@ -1727,6 +1960,75 @@ impl Dashboard {
         )
     }
 
+    fn custom_summary(&self) -> Div {
+        let values = self.clamped_draft();
+        let active = self.snapshot.is_custom_active();
+        let accent = if active {
+            theme::accent()
+        } else {
+            theme::muted()
+        };
+        let summary = if active {
+            format!(
+                "温度墙 {}℃ · SPL {}W · SPPT {}W · 显卡 {}MHz",
+                values.temp_wall, values.spl, values.sppt, values.gpu_core_clock
+            )
+        } else {
+            "自定义模式未启用".to_string()
+        };
+
+        theme::panel().p(px(14.)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            Icon::new(IconName::Activity)
+                                .with_size(Size::Size(px(16.)))
+                                .text_color(accent),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(theme::muted())
+                                        .child("当前配置"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::numeric_font())
+                                        .text_size(px(14.))
+                                        .text_color(theme::text())
+                                        .child(summary),
+                                ),
+                        ),
+                )
+                .child(chip_with_dot(
+                    if active {
+                        "已写入固件"
+                    } else {
+                        "未写入"
+                    }
+                    .to_string(),
+                    accent,
+                    if active {
+                        theme::accent()
+                    } else {
+                        theme::secondary()
+                    },
+                )),
+        )
+    }
+
     // ------------------------------------------------------------------
     // settings page
     // ------------------------------------------------------------------
@@ -1734,7 +2036,7 @@ impl Dashboard {
     fn settings_row_one(&self, cx: &mut Context<Self>) -> Div {
         let interval = theme::panel()
             .flex_1()
-            .min_h(px(238.))
+            .min_h(px(290.))
             .child(panel_header(
                 IconName::RefreshCw,
                 "刷新频率",
@@ -1767,7 +2069,7 @@ impl Dashboard {
 
         let config = theme::panel()
             .flex_1()
-            .min_h(px(238.))
+            .min_h(px(290.))
             .child(panel_header(
                 IconName::FileCog,
                 "配置文件",
@@ -1896,7 +2198,7 @@ impl Dashboard {
         };
 
         theme::panel()
-            .min_h(px(252.))
+            .min_h(px(300.))
             .child(panel_header(
                 IconName::Info,
                 "系统与权限",
@@ -1943,7 +2245,8 @@ impl Dashboard {
 }
 
 impl Render for Dashboard {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_sliders(window, cx);
         let content = self.render_inner(cx);
 
         let root = div()
@@ -2237,6 +2540,33 @@ fn thin_bar(fraction: f32, color: Rgba) -> Div {
         )
 }
 
+fn device_item(label: &'static str, value: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(theme::muted())
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(14.))
+                .text_color(theme::text())
+                .child(value),
+        )
+}
+
+fn v_divider() -> Div {
+    div()
+        .w(px(1.))
+        .h(px(30.))
+        .bg(theme::white(0.06))
+        .flex_shrink_0()
+}
+
 fn notice_toast(notice: &Notice) -> Div {
     let color = match notice.kind {
         NoticeKind::Info | NoticeKind::Success => theme::accent(),
@@ -2298,10 +2628,29 @@ fn core_label(host: &jlc_core::HostInfo) -> String {
     }
 }
 
-fn step_u8(value: u8, delta: i32, min: u8, max: u8) -> u8 {
-    (i32::from(value) + delta).clamp(i32::from(min), i32::from(max)) as u8
+fn sync_slider_state(
+    state: &mut SliderState,
+    min: f32,
+    max: f32,
+    value: f32,
+    window: &mut Window,
+    cx: &mut Context<SliderState>,
+) {
+    if (state.max_value() - max).abs() > f32::EPSILON {
+        state.set_max(max, window, cx);
+    }
+    if (state.min_value() - min).abs() > f32::EPSILON {
+        state.set_min(min, window, cx);
+    }
+    let current = match state.value() {
+        SliderValue::Single(v) => v,
+        SliderValue::Range(_, end) => end,
+    };
+    if (current - value).abs() > 0.01 {
+        state.set_value(value, window, cx);
+    }
 }
 
-fn step_u16(value: u16, delta: i32, min: u16, max: u16) -> u16 {
-    (i32::from(value) + delta).clamp(i32::from(min), i32::from(max)) as u16
+fn step_u8(value: u8, delta: i32, min: u8, max: u8) -> u8 {
+    (i32::from(value) + delta).clamp(i32::from(min), i32::from(max)) as u8
 }
