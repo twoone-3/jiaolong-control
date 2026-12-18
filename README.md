@@ -63,6 +63,11 @@
   - **Windows 电源模式**：最佳能效 / 平衡 / 最佳性能（Windows 11 电源覆盖方案 `powercfg /overlaysetactive`），启动时从注册表读取当前值
   - 所有开关与滑块松开立即生效并保存到 `settings.json`；显卡上限 / 锁频在下次启动时会自动重新应用；「恢复默认」解除显卡限制、取消 CPU 频率上限、恢复睿频并切回平衡模式
   - 缺少管理员权限时显卡锁频会提示「需要管理员权限才能修改显卡频率」
+- **启动与托盘**（设置页「启动与托盘」）：
+  - **开机自启**：启用 / 禁用计划任务「蛟龙」（登录后延迟 5 秒、最高权限）；启动时直接读取任务 XML 的实际状态
+  - **静默启动**：为计划任务添加 / 移除 `--silent` 参数，自启动时不显示窗口、直接驻留系统托盘；启动期间采样线程处于暂停状态，不读取任何数据
+  - **关闭时最小化到托盘**：开启后点击窗口关闭按钮仅隐藏到托盘；托盘期间采样线程与前端快照读取全部暂停（不读 sysinfo / NVML / 厂商 ACPI-WMI），从托盘恢复后立即恢复采样
+  - **系统托盘**：左键双击显示并激活主窗口，右键菜单提供「显示主窗口」与「退出」
 - **设置页**（图标导航栏「设置」）：
   - 采样刷新间隔：0.5 秒 / 1 秒 / 2 秒，**运行时立即生效**并保存
   - 查看配置文件路径、打开配置目录、恢复默认设置（只重置本地配置，不写固件）
@@ -70,7 +75,7 @@
 - 界面精简：无独立风扇页，卡片只保留数值、单位与必要操作，说明文字不再重复堆叠
 - 没有管理员权限时自动降级为“仅系统遥测”，并明确提示需要管理员权限
 
-**还没做**（见 [路线图](docs/roadmap.md)）：显卡 / 显存超频（NVAPI）、温度曲线、键盘与氛围灯 RGB、独显直连 / Fn / 触摸板 / 数字键锁定等系统开关、音效与 OSD、风扇曲线编辑、托盘常驻、安装包与代码签名。
+**还没做**（见 [路线图](docs/roadmap.md)）：显卡 / 显存超频（NVAPI）、温度曲线、键盘与氛围灯 RGB、独显直连 / Fn / 触摸板 / 数字键锁定等系统开关、音效与 OSD、风扇曲线编辑、安装包与代码签名。
 
 ## 技术栈
 
@@ -177,4 +182,4 @@ cargo build --release -p jiaolong-control
 
 ### English summary
 
-**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.5 adds **mode-aware fan speed control directly on the overview fan card** (RPM gauges, RPM stepping and maximum fan speed writing with read-back verification), a **clocks page** (GPU clock limit/lock via `nvidia-smi`, a CPU frequency cap, turbo boost toggle and the Windows power mode) and a **settings page** (live refresh interval, config folder actions, default reset and system/permission overview) on top of the **Fluent Design 2.0 inspired slate + acrylic Bento UI**, NVIDIA GPU telemetry via NVML, firmware performance-mode switching and the custom tuning page (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`). Tray support and packaging are on the roadmap. Licensed under Apache-2.0.
+**JiaoLong Control** is an experimental Rust + **GPUI Kit** control center for the **Mechrevo JiaoLong 16 Pro** laptop. v0.5 adds **mode-aware fan speed control directly on the overview fan card** (RPM gauges, RPM stepping and maximum fan speed writing with read-back verification), a **clocks page** (GPU clock limit/lock via `nvidia-smi`, a CPU frequency cap, turbo boost toggle and the Windows power mode) and a **settings page** (live refresh interval, config folder actions, default reset, system/permission overview, startup & tray switches) with a **system tray icon** (close-to-tray, silent auto-start and paused sampling while hidden) on top of the **Fluent Design 2.0 inspired slate + acrylic Bento UI**, NVIDIA GPU telemetry via NVML, firmware performance-mode switching and the custom tuning page (CPU temperature wall, SPL, SPPT and GPU core clock offset via `KaronOC.dll`). Packaging is on the roadmap. Licensed under Apache-2.0.

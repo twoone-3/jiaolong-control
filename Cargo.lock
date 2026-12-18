@@ -3570,10 +3570,12 @@ dependencies = [
  "jlc-app",
  "jlc-core",
  "jlc-view-logic",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "windows 0.101.0",
 ]
 
 [[package]]

@@ -36,7 +36,7 @@
 2. 每 3 秒调用一次 `VendorWmi::read_info()` 读取固件状态（含 CPU 温度计方法 22）。
 3. 组装不可变 `Arc<Snapshot>`，写入 `RwLock<Arc<Snapshot>>`。
 
-GPUI 视图在 `Dashboard::new` 中启动一个 500ms 的轻量循环：只有 `sampled_at_unix_ms` 变化时才更新本地 `Arc<Snapshot>` 并 `cx.notify()`，不阻塞 UI 线程。
+GPUI 视图在 `Dashboard::new` 中启动一个 120ms 的轻量循环：先处理托盘命令字；窗口隐藏到托盘或静默启动时直接跳过快照读取（采样线程同步暂停）；可见时只有 `sampled_at_unix_ms` 变化才更新本地 `Arc<Snapshot>` 并 `cx.notify()`。
 
 ## 厂商 ACPI-WMI 协议
 
@@ -71,7 +71,7 @@ v0.3 / v0.4 已开放：`SystemPerMode`（模式切换）、`CPUPower`（自定�
 
 ### 设置与采样间隔
 
-`AppSettings` 保存在 `%APPDATA%\JiaoLongControl\settings.json`，包含 `refresh_interval_ms`、`custom` 草稿、每模式风扇上限 `fan` 与频率控制 `clocks`。设置页的 0.5 / 1 / 2 秒选项通过 `Sampler::set_refresh_interval()` 发送 `Command::SetRefreshInterval`，采样线程立即更新本地的 `interval` 并继续按新间隔轮询；无需重启程序。
+`AppSettings` 保存在 `%APPDATA%\JiaoLongControl\settings.json`，包含 `refresh_interval_ms`、`custom` 草稿、每模式风扇上限 `fan`、频率控制 `clocks`、`silent_start` 与 `close_to_tray`。设置页的 0.5 / 1 / 2 秒选项通过 `Sampler::set_refresh_interval()` 发送 `Command::SetRefreshInterval`，采样线程立即更新本地的 `interval` 并继续按新间隔轮询；无需重启程序。
 
 ### 自定义调参（v0.3）
 
@@ -87,6 +87,14 @@ v0.3 / v0.4 已开放：`SystemPerMode`（模式切换）、`CPUPower`（自定�
 - **CPU 最高频率与睿频（`jlc-core::cpu_tune`）**：不再通过 PowerShell 调 `powercfg`，而是直接调用 PowrProf：`PowerGetActiveScheme` + `PowerRead/WriteAC/DCValueIndex` + `PowerSetActiveScheme`，同时写交流与直流值并读回校验。`PROCFREQMAX`（`75b0ae3f-…`）写 1500–5400 MHz，0 表示不限制；`PERFBOOSTMODE`（`be337238-…`）写 0 关闭睿频、2 恢复。这些值保存在当前 Windows 电源方案中，天然跨重启与退出保留。
 - **Windows 电源模式**：`powercfg /overlaysetactive OVERLAY_SCHEME_MIN | overlay_scheme_none | OVERLAY_SCHEME_MAX`，读回并校验注册表 `ActiveOverlayAcPowerScheme`（最佳能效 / 平衡 / 最佳性能）。启动时读取当前值作为初始状态。
 - **命令通道**：`Command::SetGpuClock`、`SetCpuMaxFrequency`、`SetTurboDisabled`、`SetWindowsPowerMode`；UI 在成功后更新 `settings.clocks` 并保存，失败时回滚到已确认状态并弹出 Toast。拖拽滑块只预览数值，松手才写入硬件；「恢复默认」在 UI 侧逐项解除（仅对当前生效的项发送命令），部分失败时保留成功项并汇总报错。
+
+### 系统托盘、自启动与暂停采样
+
+- **托盘（`src-gpui/src/tray.rs`）**：独立线程创建隐藏消息窗口 `JiaoLongControlTrayClass`，用 `Shell_NotifyIconW` 添加 GDI 绘制的圆形闪电图标，支持左键双击显示主窗口、右键菜单「显示主窗口 / 退出」，并处理 `TaskbarCreated` 以在资源管理器重启后重新添加图标。托盘线程不触碰任何 GPUI/`Rc` 状态，只设置共享原子命令字（`PENDING_SHOW` / `PENDING_EXIT`）并直接 `ShowWindow` 主窗口；GPUI 主循环每 120ms 取走命令字。`TrayHandle` 在 `Dashboard` 释放时向托盘窗口发送 `WM_CLOSE`，移除图标。
+- **关闭到托盘**：`main.rs` 通过 `window.on_window_should_close` 调用 `Dashboard::on_close_requested`；`close_to_tray` 开启时用 `ShowWindow(SW_HIDE)` 隐藏 HWND 并返回 `false`（不销毁窗口），同时设置 `in_tray = true` 并调用 `Sampler::set_paused(true)`。恢复时托盘线程显示窗口，主循环调用 `resume_from_tray()` 解除暂停并立即刷新快照。
+- **静默启动**：计划任务在「静默启动」开启时带有 `--silent` 参数；`main` 读取设置与参数后以 `WindowOptions { show: false, focus: false }` 创建隐藏窗口，`Sampler::start_with_gpu_clocks_paused` 以暂停状态启动，`Dashboard` 初始 `in_tray = true`。若托盘创建失败会退回到显示主窗口，避免出现不可见的僵尸进程。
+- **暂停语义**：`Sampler` 内部有 `paused: Arc<AtomicBool>`；worker 暂停时只等待 / 处理命令，不调用 `SystemSampler::sample()`、NVML 或 `VendorWmi::read_info()`；恢复后的第一个 tick 强制刷新厂商数据。
+- **开机自启（`jlc-core::autostart`）**：通过 `schtasks /query /tn 蛟龙 /xml ONE` 解析任务状态（`<Enabled>false</Enabled>` 表示禁用，`<Arguments>` 是否含 `--silent`）；启用 / 禁用使用 `schtasks /change /enable|/disable`；修改静默参数使用 PowerShell `Set-ScheduledTask`（因为 `schtasks /change /tr` 会清空工作目录），并读回校验参数与工作目录。若当前进程非管理员则返回权限错误并回滚 UI 开关。
 
 ### 显卡核心时钟（KaronOC.dll）
 

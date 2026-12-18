@@ -20,6 +20,10 @@ use jlc_core::{
 use jlc_view_logic::fan_level_rpm;
 use serde::{Deserialize, Serialize};
 
+pub use jlc_core::autostart::{
+    AUTOSTART_TASK, AutostartState, SILENT_ARG, query_autostart, set_autostart_enabled,
+    set_autostart_silent,
+};
 pub use jlc_core::cpu_tune::{
     CPU_FREQ_DEFAULT_MHZ, CPU_FREQ_MAX_MHZ, CPU_FREQ_MIN_MHZ, CPU_FREQ_STEP_MHZ, WindowsPowerMode,
 };
@@ -501,6 +505,7 @@ enum Command {
 pub struct Sampler {
     latest: Arc<RwLock<Arc<Snapshot>>>,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     commands: mpsc::Sender<Command>,
     handle: Option<JoinHandle<()>>,
 }
@@ -508,7 +513,7 @@ pub struct Sampler {
 impl Sampler {
     /// Spawns the worker thread. `interval` is clamped to at least 250 ms.
     pub fn start(interval: Duration) -> Self {
-        Self::start_internal(interval, None, None)
+        Self::start_internal(interval, None, None, false)
     }
 
     /// Like [`Sampler::start`], and re-applies saved GPU clock limit/lock
@@ -518,23 +523,42 @@ impl Sampler {
         limit_mhz: Option<u16>,
         lock_mhz: Option<u16>,
     ) -> Self {
-        Self::start_internal(interval, limit_mhz, lock_mhz)
+        Self::start_internal(interval, limit_mhz, lock_mhz, false)
     }
 
-    fn start_internal(interval: Duration, limit_mhz: Option<u16>, lock_mhz: Option<u16>) -> Self {
+    /// Like [`Sampler::start_with_gpu_clocks`], but starts paused (silent
+    /// launch to the tray: no telemetry, NVML or ACPI-WMI reads until resumed).
+    pub fn start_with_gpu_clocks_paused(
+        interval: Duration,
+        limit_mhz: Option<u16>,
+        lock_mhz: Option<u16>,
+        paused: bool,
+    ) -> Self {
+        Self::start_internal(interval, limit_mhz, lock_mhz, paused)
+    }
+
+    fn start_internal(
+        interval: Duration,
+        limit_mhz: Option<u16>,
+        lock_mhz: Option<u16>,
+        start_paused: bool,
+    ) -> Self {
         let interval = interval.max(Duration::from_millis(250));
         let latest = Arc::new(RwLock::new(Arc::new(Snapshot::default())));
         let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(start_paused));
         let (commands, command_rx) = mpsc::channel();
 
         let latest_for_thread = Arc::clone(&latest);
         let stop_for_thread = Arc::clone(&stop);
+        let paused_for_thread = Arc::clone(&paused);
         let handle = std::thread::Builder::new()
             .name("jlc-sampler".into())
             .spawn(move || {
                 run_sampler(
                     latest_for_thread,
                     stop_for_thread,
+                    paused_for_thread,
                     interval,
                     command_rx,
                     limit_mhz,
@@ -546,9 +570,16 @@ impl Sampler {
         Self {
             latest,
             stop,
+            paused,
             commands,
             handle,
         }
+    }
+
+    /// Pauses or resumes telemetry / firmware sampling (used while hidden in
+    /// the system tray). Commands are still processed while paused.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
     }
 
     /// Returns the newest snapshot without blocking for long.
@@ -641,9 +672,11 @@ impl Drop for Sampler {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_sampler(
     latest: Arc<RwLock<Arc<Snapshot>>>,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     mut interval: Duration,
     commands: Receiver<Command>,
     initial_gpu_limit_mhz: Option<u16>,
@@ -661,9 +694,11 @@ fn run_sampler(
     // The vendor ACPI-WMI connection is bound to this thread. If the firmware
     // interface is missing (other laptop models, non-admin session, ...) the
     // sampler keeps running and reports the interface as unavailable.
+    let start_paused = paused.load(Ordering::Relaxed);
     let vendor = VendorWmi::connect().ok();
     let mut vendor_info = match &vendor {
-        Some(connection) => connection.read_info(),
+        Some(connection) if !start_paused => connection.read_info(),
+        Some(_) => VendorInfo::default(),
         None => VendorInfo {
             error: Some("未检测到厂商 ACPI-WMI 接口 (MICommonInterface)".into()),
             ..VendorInfo::default()
@@ -672,8 +707,37 @@ fn run_sampler(
     // Optional vendor DLL for the GPU core clock offset.
     let gpu_clock = GpuClock::load().ok();
     let mut last_vendor_poll = Instant::now();
+    let mut was_paused = false;
 
     while !stop.load(Ordering::Relaxed) {
+        // While paused (hidden in the tray or silent startup) do not touch
+        // sysinfo, NVML or the vendor ACPI-WMI interface; only process commands.
+        if paused.load(Ordering::Relaxed) {
+            was_paused = true;
+            match commands.recv_timeout(Duration::from_millis(100)) {
+                Ok(command) => handle_command(
+                    command,
+                    &cpu_brand,
+                    &vendor,
+                    &mut vendor_info,
+                    &gpu_clock,
+                    &latest,
+                    &mut last_vendor_poll,
+                    &mut interval,
+                ),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            continue;
+        }
+        if was_paused {
+            was_paused = false;
+            // Refresh vendor data on the first tick after resuming.
+            last_vendor_poll = Instant::now() - Duration::from_secs(10);
+        }
+
         let tick = Instant::now();
 
         while let Ok(command) = commands.try_recv() {
@@ -938,6 +1002,12 @@ pub struct AppSettings {
     /// GPU / CPU frequency controls.
     #[serde(default)]
     pub clocks: ClockSettings,
+    /// When auto-starting at logon, start hidden in the tray (`--silent`).
+    #[serde(default)]
+    pub silent_start: bool,
+    /// Closing the window hides it to the system tray instead of exiting.
+    #[serde(default)]
+    pub close_to_tray: bool,
 }
 
 impl Default for AppSettings {
@@ -947,6 +1017,8 @@ impl Default for AppSettings {
             custom: CustomValues::default(),
             fan: FanPresets::default(),
             clocks: ClockSettings::default(),
+            silent_start: false,
+            close_to_tray: false,
         }
     }
 }
@@ -1018,6 +1090,8 @@ mod tests {
                 cpu_max_mhz: 3500,
                 turbo_disabled: true,
             },
+            silent_start: true,
+            close_to_tray: true,
         };
         settings.save_to(&path).unwrap();
         assert_eq!(AppSettings::load_from(&path), Some(settings.clone()));
@@ -1037,6 +1111,8 @@ mod tests {
         assert_eq!(parsed.custom, CustomValues::default());
         assert_eq!(parsed.fan, FanPresets::default());
         assert_eq!(parsed.clocks, ClockSettings::default());
+        assert!(!parsed.silent_start);
+        assert!(!parsed.close_to_tray);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use jlc_core::{AcType, PowerSource, SystemMode};
 use jlc_view_logic::{self as vl, ModeId, ModeSpec};
 
 use crate::theme;
+use crate::tray;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NoticeKind {
@@ -93,13 +94,20 @@ pub struct Dashboard {
     windows_power: WindowsPowerMode,
     /// Fan value while the slider is being dragged, before the write on release.
     fan_live: Option<u8>,
+    /// True while the window is hidden in the tray (sampling is paused).
+    in_tray: bool,
+    allow_exit: bool,
+    autostart_enabled: bool,
+    tray: Option<tray::TrayHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Dashboard {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>, start_hidden: bool) -> Self {
         let settings = AppSettings::load();
         let draft = settings.custom;
+        let autostart = jlc_app::query_autostart();
+        let autostart_enabled = autostart.exists && autostart.enabled;
         let page = std::env::var("JLC_START_PAGE")
             .ok()
             .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
@@ -113,10 +121,11 @@ impl Dashboard {
         let clocks = settings.clocks;
         let windows_power =
             jlc_app::read_windows_power_mode().unwrap_or(WindowsPowerMode::Balanced);
-        let sampler = Sampler::start_with_gpu_clocks(
+        let sampler = Sampler::start_with_gpu_clocks_paused(
             settings.interval(),
             clocks.gpu_limit(),
             clocks.gpu_lock(),
+            start_hidden,
         );
         let snapshot = sampler.latest();
 
@@ -224,14 +233,27 @@ impl Dashboard {
             },
         ));
 
-        // Mirror the latest immutable snapshot into the view at 2 Hz. The
-        // sampler thread itself polls at the configured interval.
+        // Mirror the latest immutable snapshot into the view, and service tray
+        // commands. While hidden in the tray we do not read snapshots at all;
+        // the sampler thread is paused as well.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(500))
+                    .timer(Duration::from_millis(120))
                     .await;
                 let alive = this.update(cx, |this, cx| {
+                    let pending = tray::take_pending();
+                    if pending & tray::PENDING_SHOW != 0 {
+                        this.resume_from_tray(cx);
+                    }
+                    if pending & tray::PENDING_EXIT != 0 {
+                        this.sampler.set_paused(true);
+                        cx.quit();
+                        return;
+                    }
+                    if this.in_tray {
+                        return;
+                    }
                     let next = this.sampler.latest();
                     if next.sampled_at_unix_ms == this.snapshot.sampled_at_unix_ms {
                         return;
@@ -296,6 +318,10 @@ impl Dashboard {
             clocks,
             windows_power,
             fan_live: None,
+            in_tray: start_hidden,
+            allow_exit: false,
+            autostart_enabled,
+            tray: None,
             _subscriptions: subscriptions,
         }
     }
@@ -788,11 +814,16 @@ impl Dashboard {
         let _ = self
             .sampler
             .set_refresh_interval(defaults.refresh_interval_ms);
+        let clocks = self.clocks;
+        let silent_start = self.settings.silent_start;
+        let close_to_tray = self.settings.close_to_tray;
         self.settings = defaults.clone();
         self.draft = defaults.custom;
         // Frequency controls have their own reset action and may be enforced on
-        // hardware; keep their state untouched when resetting local settings.
-        self.settings.clocks = self.clocks;
+        // hardware; startup / tray preferences also stay as they are.
+        self.settings.clocks = clocks;
+        self.settings.silent_start = silent_start;
+        self.settings.close_to_tray = close_to_tray;
         let _ = self.settings.save();
         self.set_notice(
             Notice::success("已恢复默认设置（未向硬件写入任何参数）"),
@@ -1373,6 +1404,7 @@ impl Dashboard {
                 .child(self.power_mode_card(cx)),
             Page::Settings => content
                 .child(self.settings_row_one(cx))
+                .child(self.settings_startup_card(cx))
                 .child(self.settings_row_two()),
         }
     }
@@ -2690,13 +2722,155 @@ impl Dashboard {
     }
 
     // ------------------------------------------------------------------
+    // startup + tray
+    // ------------------------------------------------------------------
+
+    pub fn attach_tray(&mut self, tray: tray::TrayHandle) {
+        self.tray = Some(tray);
+    }
+
+    /// Called from the window's should-close hook. Returning `false` keeps the
+    /// window alive; with close-to-tray on we hide it and pause sampling.
+    pub fn on_close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.allow_exit || !self.settings.close_to_tray {
+            return true;
+        }
+        self.enter_tray(window, cx);
+        false
+    }
+
+    fn enter_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_tray {
+            return;
+        }
+        if let Some(hwnd) = tray::window_hwnd(window) {
+            tray::hide_main_window(hwnd);
+        }
+        self.in_tray = true;
+        self.sampler.set_paused(true);
+        cx.notify();
+    }
+
+    pub fn resume_from_tray(&mut self, cx: &mut Context<Self>) {
+        if !self.in_tray {
+            return;
+        }
+        self.in_tray = false;
+        self.sampler.set_paused(false);
+        self.snapshot = self.sampler.latest();
+        cx.notify();
+    }
+
+    fn toggle_autostart(&mut self, cx: &mut Context<Self>) {
+        let want = !self.autostart_enabled;
+        match jlc_app::set_autostart_enabled(want) {
+            Ok(()) => {
+                self.autostart_enabled = want;
+                if want {
+                    if let Err(err) = jlc_app::set_autostart_silent(self.settings.silent_start) {
+                        self.set_notice(
+                            Notice::error(format!("已开启开机自启，但静默参数同步失败：{err}")),
+                            cx,
+                        );
+                        return;
+                    }
+                    self.set_notice(Notice::success("已开启开机自启（计划任务「蛟龙」）"), cx);
+                } else {
+                    self.set_notice(Notice::success("已关闭开机自启"), cx);
+                }
+            }
+            Err(err) => self.set_notice(Notice::error(err), cx),
+        }
+    }
+
+    fn toggle_silent_start(&mut self, cx: &mut Context<Self>) {
+        let want = !self.settings.silent_start;
+        match jlc_app::set_autostart_silent(want) {
+            Ok(()) => {
+                self.settings.silent_start = want;
+                let _ = self.settings.save();
+                self.set_notice(
+                    Notice::success(if want {
+                        "已开启静默启动（自启动时直接驻留托盘）"
+                    } else {
+                        "已关闭静默启动"
+                    }),
+                    cx,
+                );
+            }
+            Err(err) => self.set_notice(Notice::error(err), cx),
+        }
+    }
+
+    fn toggle_close_to_tray(&mut self, cx: &mut Context<Self>) {
+        self.settings.close_to_tray = !self.settings.close_to_tray;
+        let _ = self.settings.save();
+        let on = self.settings.close_to_tray;
+        self.set_notice(
+            Notice::success(if on {
+                "关闭窗口时将最小化到托盘并暂停采样"
+            } else {
+                "关闭窗口时将直接退出"
+            }),
+            cx,
+        );
+    }
+
+    fn settings_startup_card(&self, cx: &mut Context<Self>) -> Div {
+        let autostart = startup_tile(
+            "startup-autostart",
+            "开机自启",
+            "登录后自动启动（计划任务「蛟龙」）",
+            self.autostart_enabled,
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.toggle_autostart(cx);
+        }));
+        let silent = startup_tile(
+            "startup-silent",
+            "静默启动",
+            "自启动时不显示窗口，直接驻留托盘",
+            self.settings.silent_start,
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.toggle_silent_start(cx);
+        }));
+        let close_to_tray = startup_tile(
+            "startup-tray",
+            "关闭时最小化到托盘",
+            "驻留托盘时暂停采样与遥测",
+            self.settings.close_to_tray,
+        )
+        .on_click(cx.listener(|this, _event: &ClickEvent, _window, cx| {
+            this.toggle_close_to_tray(cx);
+        }));
+
+        theme::panel()
+            .child(panel_header(
+                IconName::Power,
+                "启动与托盘",
+                "STARTUP & TRAY",
+                theme::accent(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .mt(px(16.))
+                    .child(autostart)
+                    .child(silent)
+                    .child(close_to_tray),
+            )
+    }
+
+    // ------------------------------------------------------------------
     // settings page
     // ------------------------------------------------------------------
 
     fn settings_row_one(&self, cx: &mut Context<Self>) -> Div {
         let interval = theme::panel()
             .flex_1()
-            .min_h(px(290.))
+            .min_h(px(238.))
             .child(panel_header(
                 IconName::RefreshCw,
                 "刷新频率",
@@ -2729,7 +2903,7 @@ impl Dashboard {
 
         let config = theme::panel()
             .flex_1()
-            .min_h(px(290.))
+            .min_h(px(238.))
             .child(panel_header(
                 IconName::FileCog,
                 "配置文件",
@@ -2858,7 +3032,7 @@ impl Dashboard {
         };
 
         theme::panel()
-            .min_h(px(300.))
+            .min_h(px(252.))
             .child(panel_header(
                 IconName::Info,
                 "系统与权限",
@@ -3305,6 +3479,82 @@ fn effective_gpu_range(settings: &ClockSettings) -> Option<(bool, u16)> {
     } else {
         None
     }
+}
+
+fn toggle_pill(on: bool) -> Div {
+    let base = div()
+        .flex()
+        .items_center()
+        .w(px(42.))
+        .h(px(24.))
+        .p(px(3.))
+        .rounded_full()
+        .bg(if on {
+            theme::accent()
+        } else {
+            theme::white(0.12)
+        });
+    let base = if on {
+        base.justify_end()
+    } else {
+        base.justify_start()
+    };
+    base.child(div().size(px(16.)).rounded_full().bg(if on {
+        theme::on_accent()
+    } else {
+        theme::secondary()
+    }))
+}
+
+fn startup_tile(
+    id: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    on: bool,
+) -> Stateful<Div> {
+    let accent = theme::accent();
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .flex_1()
+        .h(px(72.))
+        .px(px(16.))
+        .bg(if on {
+            accent.opacity(0.12)
+        } else {
+            theme::white(0.03)
+        })
+        .border_1()
+        .border_color(if on {
+            accent.opacity(0.6)
+        } else {
+            theme::white(0.06)
+        })
+        .rounded(px(10.))
+        .cursor_pointer()
+        .id(id)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if on { accent } else { theme::text() })
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(theme::secondary())
+                        .child(hint),
+                ),
+        )
+        .child(toggle_pill(on))
 }
 
 fn toggle_switch(id: &'static str, on: bool) -> Stateful<Div> {
