@@ -16,7 +16,7 @@
 - **只针对机械革命 蛟龙 16 Pro**（本机：AMD Ryzen 7 7745HX / NVIDIA RTX 4060 Laptop GPU，主板识别 `Jiaolong Series MRID6`）。其他机型的传感器覆盖不在目标范围内。
 - 控制通道使用固件自带的 **ACPI-WMI**（`MICommonInterface`）以及显卡时钟用的 `KaronOC.dll`（运行时加载，不随仓库分发；放到 exe 同目录或设置 `KARONOC_DLL` 环境变量）。
 - 界面完全独立设计：**Fluent Design 2.0 风格**的深石板灰蓝界面（亚克力质感卡片）+ 极窄图标导航栏 + Bento Grid 模块化卡片；不需要兼容原版或第三方 UI。
-- 旧版 C#/WPF 控制台（第三方魔改版）只用于确认协议与行为，不再修改也不再依赖。
+- 旧版第三方 C#/WPF 控制台仅用于确认协议与行为，现已从本机移除；本项目完全独立。
 
 ## 当前状态
 
